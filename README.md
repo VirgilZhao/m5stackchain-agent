@@ -2,6 +2,10 @@
 
 让 M5Stack StackChan 显示 Claude / Codex 额度、提示作业事件、在机器人上应答授权，并能语音对话。设计见 [docs/DESIGN.md](docs/DESIGN.md)。
 
+![机器人屏幕总览](docs/screenshots/overview.png)
+
+机器人屏幕的真实截图（320×240 放大两倍）。第一行：待机、工作中、任务完成、在听、在想；第二行：在说、额度总览、Claude 额度、Codex 额度、授权卡片。表情和语音状态是用调试命令摆出来的，授权卡片和 Codex 会话是演示数据。
+
 - `firmware/`：机器人固件（PlatformIO + Arduino + 官方 StackChan-BSP）
 - `bridge/`：电脑端守护进程（Node），详见 [bridge/README.md](bridge/README.md)
 - `macapp/`：Mac 菜单栏程序（Swift），详见 [macapp/README.md](macapp/README.md)
