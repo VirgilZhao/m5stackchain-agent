@@ -34,12 +34,16 @@ class Robot implements Link {
   }
 }
 
+/** 开过的控制连接：断言失败的测试来不及自己关，留着的话 server.close() 等不到头，整个进程退不出去。 */
+const clients = new Set<Client>();
+
 /** 一条控制连接：按行收，发命令。 */
 class Client {
   lines: Record<string, unknown>[] = [];
   private buf = '';
   private sock: Socket;
   constructor(path: string) {
+    clients.add(this);
     this.sock = connect(path);
     this.sock.setEncoding('utf8');
     this.sock.on('error', () => {});
@@ -115,6 +119,7 @@ before(async () => {
 });
 
 after(() => {
+  for (const c of clients) c.close();
   hub.stop();
   bridge.stop();
   server.close();
@@ -127,9 +132,10 @@ test('subscribe：立刻收到完整快照，格式与约定一致', async () =>
   const c = new Client(sockPath);
   c.send({ op: 'subscribe' });
   const s = await c.next((m) => m.t === 'state');
-  assert.deepEqual(Object.keys(s), ['t', 'bridge', 'conns', 'quota', 'sessions', 'asks', 'voice', 'settings', 'integrations', 'wifi', 'pairing']);
+  assert.deepEqual(Object.keys(s), ['t', 'bridge', 'conns', 'quota', 'sessions', 'asks', 'voice', 'settings', 'integrations', 'wifi', 'pairing', 'ota']);
   assert.deepEqual(s.wifi, { lan: false, mdns: false, robot: null, nets: null, scanning: false });
   assert.deepEqual(s.pairing, []);
+  assert.deepEqual(s.ota, { state: 'idle', id: null, pct: null, last: null });
   assert.deepEqual(s.bridge, { version: '9.9.9', pid: 4242, startedAt: 1_800_000_000 });
   assert.deepEqual(s.conns, [{ id: 'serial#1', kind: 'serial', online: true, fw: '0.2.1', bat: 90 }]);
   assert.deepEqual(s.quota, [

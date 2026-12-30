@@ -11,6 +11,9 @@
  * 交互模式（终端）：a 允许 / d 拒绝 / p 回电脑 / k 知道了 / r 刷新额度 / q 退出；
  *   v 语音测试（用文件当麦克风）/ t 切换对话对象 / x 取消语音；+ - 调音量 / n 切换勿扰（都会上报 cfg）。
  * 收到 bridge 的 `set` 会照做并回 `cfg`；收到 `wifi` 只显示名称和地址，密码不显示。
+ * 收到 `ota start` 会真的去 bridge 把固件拉下来核对（不写文件），回报进度，然后「重启」：断开重连，
+ *   hello 里的版本号变成 sim-ota-<固件 SHA-256 的前 8 位>。--ota-fail <原因> 让它直接回报失败。
+ * 收到 `dbg` 会回一条 `dbg`；`shot` / `lcdshot` 回一屏渐变色的截图；`hold` 只在 --pty 模式下应答授权。
  * 非终端或 --plain：逐行打印收到的消息（音频帧只计数）；从 stdin 读同样的单字母命令（每行一个）。
  * --voice-once：连上后自动做一次语音测试，打印结果后退出（出错时退出码 1）。
  */
@@ -29,11 +32,15 @@ import {
   type Choice,
   type DeviceMsg,
   type NoteMsg,
+  type OtaStartMsg,
   type QuotaMsg,
+  SHOT_H,
+  SHOT_W,
   type SessionMsg,
   type Source,
   type VoiceStateMsg,
 } from '../protocol.js';
+import { runSimOta } from './ota-client.js';
 import { formatReport, loadMicWav, saveWav, synthQuestion, VoiceTest } from './voice-client.js';
 
 interface SimAsk extends AskMsg {
@@ -67,6 +74,33 @@ export class SimState {
   }
   /** 上一条消息改了设置：调用方要回一条 cfg。 */
   cfgDirty = false;
+  /** hello 里报的固件版本；「升级」之后会变。 */
+  fw = 'sim-0.1.0';
+  /** 是不是经 WebSocket 连的（真机经 Wi-Fi 连着时不接受 `hold`）。 */
+  viaWs = true;
+  /** 收到的升级命令，由调用方去下载。 */
+  otaStart: OtaStartMsg | null = null;
+  /** 要回给 bridge 的调试回复和截屏行，由调用方发出去。 */
+  dbgOut: DeviceMsg[] = [];
+
+  private onDbg(body: Record<string, unknown>): void {
+    const cmd = typeof body.cmd === 'string' ? body.cmd : '';
+    const reply = (extra: Record<string, unknown> = {}): void => void this.dbgOut.push({ t: 'dbg', body: { cmd, ...extra } });
+    if (cmd === 'shot' || cmd === 'lcdshot') {
+      for (let y = 0; y < SHOT_H; y++) this.dbgOut.push({ t: 'shot', y, d: simShotRow(y).toString('base64') });
+      this.dbgOut.push({ t: 'shot', end: true });
+    } else if (cmd === 'hold') {
+      // 等于按住「允许」。和真机一样：经 Wi-Fi 连着时不认。
+      if (this.viaWs) return reply({ err: 'ws' });
+      const a = this.asks[0];
+      if (a && (!a.opts || a.opts.includes('allow'))) {
+        this.asks.shift();
+        this.dbgOut.push({ t: 'answer', id: a.id, choice: 'allow' });
+      }
+      reply();
+    } else if (cmd === 'info') reply({ fw: this.fw, vol: this.vol, dnd: this.dnd, asks: this.asks.length });
+    else reply();
+  }
 
   note(line: string): void {
     this.history.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
@@ -135,6 +169,13 @@ export class SimState {
           this.wifiOut.push(this.wifiReport('cleared'));
         } else this.wifiOut.push(this.wifiReport(this.wifi ? 'up' : 'none'));
         break;
+      case 'ota':
+        this.otaStart = msg;
+        this.note(`收到升级命令：${msg.size} 字节，从 ${msg.host}:${msg.port} 下载`);
+        break;
+      case 'dbg':
+        this.onDbg(msg.body);
+        break;
     }
     return 'other';
   }
@@ -143,6 +184,14 @@ export class SimState {
   expire(nowMs: number): void {
     this.asks = this.asks.filter((a) => a.deadlineMs > nowMs);
   }
+}
+
+/** 模拟器「截屏」的一行：横向红色渐变、纵向绿色渐变（RGB565，小端）。 */
+export function simShotRow(y: number): Buffer {
+  const row = Buffer.alloc(SHOT_W * 2);
+  const g = Math.round((y * 63) / (SHOT_H - 1));
+  for (let x = 0; x < SHOT_W; x++) row.writeUInt16LE((Math.round((x * 31) / (SHOT_W - 1)) << 11) | (g << 5) | 15, x * 2);
+  return row;
 }
 
 /** 模拟器「扫描」到的网络。 */
@@ -257,9 +306,24 @@ function main(): void {
 
   const send = (msg: DeviceMsg): void => {
     write?.(encodeDeviceLine(msg));
-    if (plain && msg.t !== 'au') process.stdout.write(`→ ${JSON.stringify(msg)}\n`);
+    if (plain && msg.t !== 'au' && msg.t !== 'shot') process.stdout.write(`→ ${JSON.stringify(msg)}\n`);
   };
-  const hello = (): void => send({ t: 'hello', v: 1, fw: 'sim-0.1.0', bat: 100, vol: state.vol, dnd: state.dnd });
+  const hello = (): void => send({ t: 'hello', v: 1, fw: state.fw, bat: 100, vol: state.vol, dnd: state.dnd });
+  /** 「重启」：WebSocket 模式下断开重连，伪终端模式下像刚上电一样主动发 hello。 */
+  let reboot: () => void = () => hello();
+  let otaBusy = false;
+  const startOta = (msg: OtaStartMsg): void => {
+    if (otaBusy) return send({ t: 'ota', op: 'err', why: 'busy' });
+    otaBusy = true;
+    const opts = typeof args['ota-fail'] === 'string' ? { fail: args['ota-fail'] } : {};
+    void runSimOta(msg, activeKey ?? '', send, opts).then((ok) => {
+      otaBusy = false;
+      if (!ok) return say('升级：失败');
+      state.fw = `sim-ota-${msg.sha256.slice(0, 8)}`;
+      say(`升级：校验通过，重启后版本是 ${state.fw}`);
+      setTimeout(() => reboot(), 500);
+    });
+  };
   const sendCfg = (): void => send({ t: 'cfg', vol: state.vol, dnd: state.dnd });
 
   const draw = (): void => {
@@ -369,6 +433,12 @@ function main(): void {
     const kind = state.apply(line, Date.now());
     if (msg?.t === 'voice') test?.onVoice(msg);
     for (const m of state.wifiOut.splice(0)) send(m);
+    for (const m of state.dbgOut.splice(0)) send(m);
+    if (state.otaStart) {
+      const o = state.otaStart;
+      state.otaStart = null;
+      startOta(o);
+    }
     if (plain && msg?.t === 'wifi' && 'ssid' in msg) process.stdout.write(`* 收到 Wi-Fi 配对信息：${msg.ssid} → ${msg.host}:${msg.port}（密码 ${msg.pass.length} 个字符，密钥 ${msg.key.length} 个字符）\n`);
     if (state.cfgDirty) {
       // 真机约定：设置变了就上报一条 cfg。
@@ -448,6 +518,7 @@ function main(): void {
       write = (line) => {
         if (sock.readyState === sock.OPEN) sock.send(line);
       };
+      reboot = () => sock.close();
       if (plain) process.stdout.write(`* 已连接 ${url}\n`);
       draw();
     });
@@ -486,6 +557,7 @@ function main(): void {
         process.stdout.write(`* 伪终端 ${head.slice(0, i)}\n`);
         data = Buffer.from(head.slice(i + 1), 'latin1');
         state.connected = true;
+        state.viaWs = false;
         write = (line) => void helper.stdin.write(line);
         // 真机上电后会主动发 hello；bridge 可能晚于模拟器启动，所以隔一会儿发一次直到对上。
         const greet = setInterval(() => (helloSent ? clearInterval(greet) : hello()), 1000);

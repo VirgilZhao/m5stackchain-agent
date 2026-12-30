@@ -99,7 +99,9 @@ function ctlConnection(hub: CtlHub, sock: Socket, first: Record<string, unknown>
       else unsubscribe = hub.subscribe(send);
       return;
     }
-    send(JSON.stringify(hub.command(r)) + '\n');
+    const out = hub.run(r);
+    if (out instanceof Promise) void out.then((o) => send(JSON.stringify(o) + '\n'));
+    else send(JSON.stringify(out) + '\n');
   };
   const feed = (chunk: string): void => {
     buf += chunk;

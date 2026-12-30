@@ -9,6 +9,8 @@
 #include <WiFi.h>
 #include <mbedtls/base64.h>
 #include <esp_partition.h>
+#include <esp_ota_ops.h>
+#include <SHA2Builder.h>
 #include <esp_wn_iface.h>
 #include <esp_wn_models.h>
 #include <model_path.h>
@@ -16,7 +18,7 @@
 #include "blob_shapes.h"
 #include "bloub_anim.h"
 
-#define FW_VERSION "0.4.0"
+#define FW_VERSION "0.5.0"
 
 namespace {
 
@@ -58,6 +60,7 @@ uint32_t bannerUntil = 0, bannerAt = 0, happyUntil = 0;
 uint8_t bannerKind = 0;  // 0 提示 1 完成 2 警告
 uint32_t faceUs[6] = {};  // 脸的局部刷新各段耗时：算姿态、清空、绘制、推送（dbg info 里的 fus）
 uint32_t drawUs = 0, renderUs = 0;  // 最近一次整屏绘制加推送的耗时，dbg info 里的 rus
+volatile uint8_t otaState = 0;  // 无线升级：0 空闲 1 正在下载 2 成功待重启 3 失败待上报
 uint32_t loopGapMax = 0;  // 主循环两圈之间的最长间隔（调试用，info 读一次清零）
 bool uiDirty = true;  // 有事件（收到消息、点按、滑动）时置位，下一帧整屏重画
 bloub::Engine fe;      // 脸的动画播放器
@@ -93,7 +96,7 @@ void applyVol()
 
 M5Canvas cv(&M5.Display);
 
-bool online() { return everRx && millis() - lastRxMs < 70000; }
+bool online() { return everRx && (int32_t)(millis() - lastRxMs) < 70000; }
 uint32_t nowEpoch() { return epochBase ? epochBase + (millis() - epochAtMs) / 1000 : 0; }
 
 // ---------------------------------------------------------------- 发送 ----
@@ -133,7 +136,32 @@ int dbgPc = -1, dbgWs = -1;  // 调试：强制显示某种电脑 / Wi-Fi 状态
 int proxRaw = -1;
 uint32_t lastNearMs = 0;
 
-bool usbActive() { return everUsb && Serial.isPlugged() && millis() - lastUsbRxMs < 70000; }
+// USB 这条线在用：70 秒内收到过电脑的消息，且没有"连续 3 秒以上检测不到 USB"。
+// isPlugged() 偶尔会有一瞬间读成没插，只看瞬时值会让机器人误以为线拔了、去连一次 Wi-Fi 又马上断开。
+// 时间差一律按有符号数比：别的任务（唤醒检测）也会调到这里，读到的 now 可能比另一个任务刚写下的时间早 1 毫秒，
+// 无符号相减会变成四十多亿，被当成"早就超时了"。
+struct UsbDiag {
+    uint32_t glitches = 0, maxGoneMs = 0;  // isPlugged() 读成没插的次数、最长一次持续多久
+    uint32_t jobs = 0, jobAtMs = 0;        // 插着 USB 用过之后又去连 Wi-Fi 的次数、最近一次的时刻
+    int32_t jobRxAge = 0, jobGoneMs = 0;   // 那一刻：距上次 USB 收到消息多久、已经连续多久检测不到 USB（-1 为检测得到）
+    bool jobPlug = false;
+} usbDiag;
+bool usbGoneFlag = false;
+uint32_t usbGoneSince = 0;
+bool usbActive()
+{
+    uint32_t now = millis();
+    if (Serial.isPlugged()) {
+        if (usbGoneFlag) {
+            uint32_t dur = now - usbGoneSince;
+            if ((int32_t)dur > 0 && dur > usbDiag.maxGoneMs) usbDiag.maxGoneMs = dur;
+        }
+        usbGoneFlag = false;
+    } else if (!usbGoneFlag)
+        usbGoneSince = now, usbGoneFlag = true, usbDiag.glitches++;
+    bool gone = usbGoneFlag && (int32_t)(now - usbGoneSince) > 3000;
+    return everUsb && !gone && (int32_t)(now - lastUsbRxMs) < 70000;
+}
 
 void wsSendFrame(uint8_t op, const char* p, size_t n)
 {
@@ -159,6 +187,17 @@ void wsSendFrame(uint8_t op, const char* p, size_t n)
 void linkSend(const char* p, size_t n)
 {
     if (wsUp && !usbActive())
+        wsSendFrame(1, p, n);
+    else {
+        Serial.write((const uint8_t*)p, n);
+        Serial.write('\n');
+    }
+}
+// 调试命令的回复：从哪条连接来的就发回哪条
+bool replyWs = false;
+void replyLine(const char* p, size_t n)
+{
+    if (replyWs)
         wsSendFrame(1, p, n);
     else {
         Serial.write((const uint8_t*)p, n);
@@ -396,6 +435,7 @@ volatile bool wkSensDirty = false;
 int16_t* wkRec = nullptr;
 volatile int wkRecLen = 0, wkRecPos = 0;  // 采样数；Pos == Len 且 Len > 0 表示录完待发
 volatile bool wkRecReady = false;
+bool wkRecWs = false;
 
 void spkTake(int holdMs)
 {
@@ -472,7 +512,7 @@ void wakeLoad(int n)
 }
 bool wakeWanted()
 {
-    return cfg.wake && cfg.wake == wkLoaded && wkData[0] && !cfg.dnd && voice == VS_IDLE && askCount == 0 && !wakeUiBusy && online() &&
+    return !otaState && cfg.wake && cfg.wake == wkLoaded && wkData[0] && !cfg.dnd && voice == VS_IDLE && askCount == 0 && !wakeUiBusy && online() &&
            toneI >= toneN && ringHead == ringTail && (int32_t)(millis() - wakeHoldUntil) >= 0;
 }
 void wakeTask(void*)
@@ -555,6 +595,7 @@ void sendAudio(const int16_t* s, int n)
 }
 void voiceStart()
 {
+    if (otaState) return;  // 升级期间不开对话
     if (!online()) {
         snprintf(banner, sizeof(banner), "未连接电脑");
         bannerUntil = millis() + 2000;
@@ -1009,6 +1050,221 @@ void onWifi(JsonDocument& d)
     sendWifiState("saved");
 }
 
+// ---------------------------------------------------------------- 无线升级 ----
+// 电脑发 {"t":"ota","op":"start",...}，机器人经 Wi-Fi 用明文 HTTP（局域网）把固件拉下来写进空闲的 app 槽位，
+// 边下边算 SHA-256，对上了才切换启动分区。下载在单独的任务里，主循环只管进度、屏幕和上报。
+// 回滚：引导程序开了 app rollback（CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE）。新固件第一次启动处于「待确认」，
+// 3 分钟内收到电脑的消息（USB 或 Wi-Fi）才确认；超时主动回滚；期间任何复位（崩溃、断电）引导程序也会回到旧固件。
+struct Ota {
+    char host[64] = "", path[96] = "", sha[65] = "";
+    uint16_t port = 0;
+    uint32_t size = 0;
+    volatile uint32_t got = 0;
+    int sentPct = -5, shownPct = -1;
+    char why[12] = "";
+    bool viaUsb = true;
+    uint32_t doneAt = 0;
+} ota;
+bool otaPendingVerify = false;  // 这次启动是刚升级上来的，还没确认
+void otaSend(JsonDocument& d)
+{
+    static char buf[160];
+    size_t n = serializeJson(d, buf, sizeof(buf));
+    if (ota.viaUsb || usbActive() || !wsUp) {
+        Serial.write((const uint8_t*)buf, n);
+        Serial.write('\n');
+    } else
+        wsSendFrame(1, buf, n);
+}
+void otaReply(const char* op, const char* why = nullptr, int pct = -1)
+{
+    JsonDocument d;
+    d["t"] = "ota";
+    d["op"] = op;
+    if (why) d["why"] = why;
+    if (pct >= 0) d["pct"] = pct;
+    otaSend(d);
+}
+void otaFail(const char* why)
+{
+    cp(ota.why, sizeof(ota.why), why);
+    otaState = 3;
+}
+void otaTask(void*)
+{
+    WiFiClient c;
+    esp_ota_handle_t h = 0;
+    bool begun = false;
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+    const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
+    SHA256Builder sha;
+    do {
+        if (!buf || !part) {
+            otaFail("write");
+            break;
+        }
+        if (!c.connect(ota.host, ota.port, 5000)) {
+            otaFail("http");
+            break;
+        }
+        c.setNoDelay(true);
+        c.printf("GET %s HTTP/1.1\r\nHost: %s:%u\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n", ota.path, ota.host, ota.port, wcfg.key);
+        // 响应头：只要状态码；逐行读到空行
+        char ln[128];
+        int n = 0, code = 0, lines = 0;
+        bool headDone = false;
+        uint32_t t0 = millis();
+        while (!headDone && millis() - t0 < 10000) {
+            if (!c.available()) {
+                if (!c.connected()) break;
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            char ch = c.read();
+            if (ch == '\n') {
+                ln[n] = 0;
+                if (lines++ == 0) code = !strncmp(ln, "HTTP/1.", 7) ? atoi(ln + 9) : 0;
+                else if (n == 0) headDone = true;
+                n = 0;
+            } else if (ch != '\r' && n < (int)sizeof(ln) - 1)
+                ln[n++] = ch;
+        }
+        if (!headDone || code != 200) {
+            otaFail("http");
+            break;
+        }
+        if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &h) != ESP_OK) {
+            otaFail("write");
+            break;
+        }
+        begun = true;
+        sha.begin();
+        uint32_t last = millis();
+        bool bad = false;
+        while (ota.got < ota.size) {
+            int av = c.available();
+            if (av <= 0) {
+                if (!c.connected() || millis() - last > 15000) {  // 对面关了或 15 秒没数据
+                    otaFail("http");
+                    bad = true;
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            int want = min<uint32_t>(min(av, 4096), ota.size - ota.got);
+            int r = c.read(buf, want);
+            if (r <= 0) continue;
+            last = millis();
+            sha.add(buf, r);
+            if (esp_ota_write(h, buf, r) != ESP_OK) {
+                otaFail("write");
+                bad = true;
+                break;
+            }
+            ota.got += r;
+        }
+        if (bad) break;
+        sha.calculate();
+        if (strcasecmp(sha.toString().c_str(), ota.sha)) {  // 内容不对：丢掉，不切换
+            otaFail("sha");
+            break;
+        }
+        begun = false;
+        if (esp_ota_end(h) != ESP_OK || esp_ota_set_boot_partition(part) != ESP_OK) {  // end 会再校验一遍镜像格式
+            otaFail("write");
+            break;
+        }
+        otaState = 2;
+    } while (false);
+    if (begun) esp_ota_abort(h);
+    c.stop();
+    if (buf) heap_caps_free(buf);
+    vTaskDelete(nullptr);
+}
+void onOta(JsonDocument& d)
+{
+    if (strcmp(d["op"] | "", "start")) return;
+    bool busyNow = otaState != 0;
+    if (!busyNow) ota.viaUsb = lineFromUsb;
+    const char* host = d["host"] | "";
+    const char* path = d["path"] | "";
+    const char* sha = d["sha256"] | "";
+    uint32_t size = d["size"] | 0u;
+    const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
+    bool charging = M5.Power.isCharging() || Serial.isPlugged();
+    const char* why = busyNow || voice != VS_IDLE || askCount > 0 ? "busy"
+                      : batteryPct() < 30 && !charging           ? "battery"
+                      : WiFi.status() != WL_CONNECTED            ? "nowifi"
+                      : !wcfg.key[0]                             ? "nokey"
+                      : size == 0 || !part || size > part->size  ? "size"
+                      : !host[0] || strlen(host) >= sizeof(ota.host) || path[0] != '/' || strlen(path) >= sizeof(ota.path) || strlen(sha) != 64 ? "args"
+                                                                 : nullptr;
+    if (why) {
+        if (busyNow) {  // 已经在升级：只回这一条，不打断正在跑的
+            JsonDocument e;
+            e["t"] = "ota", e["op"] = "err", e["why"] = why;
+            static char b[80];
+            size_t n = serializeJson(e, b, sizeof(b));
+            bool save = replyWs;
+            replyWs = !lineFromUsb;
+            replyLine(b, n);
+            replyWs = save;
+        } else
+            otaReply("err", why);
+        return;
+    }
+    cp(ota.host, sizeof(ota.host), host);
+    cp(ota.path, sizeof(ota.path), path);
+    cp(ota.sha, sizeof(ota.sha), sha);
+    ota.port = d["port"] | 8765;
+    ota.size = size;
+    ota.got = 0;
+    ota.sentPct = -5, ota.shownPct = -1;
+    otaState = 1;
+    motionAbort();
+    if (xTaskCreatePinnedToCore(otaTask, "ota", 8192, nullptr, 2, nullptr, 0) != pdPASS) {
+        otaState = 0;
+        otaReply("err", "write");
+        return;
+    }
+    otaReply("prog", nullptr, 0);
+    ota.sentPct = 0;
+    uiDirty = true;
+}
+void tickOta()
+{
+    if (otaPendingVerify) {
+        if (everRx) {  // 收到过电脑的消息（USB 或 Wi-Fi 上的都算）：新固件能用，确认下来
+            esp_ota_mark_app_valid_cancel_rollback();
+            otaPendingVerify = false;
+        } else if (millis() > 180000)
+            esp_ota_mark_app_invalid_rollback_and_reboot();  // 3 分钟联系不上电脑：回到上一个固件
+    }
+    if (otaState == 1) {
+        int pct = ota.size ? (int)((uint64_t)ota.got * 100 / ota.size) : 0;
+        if (pct >= ota.sentPct + 5 && pct < 100) {
+            ota.sentPct = pct - pct % 5;
+            otaReply("prog", nullptr, ota.sentPct);
+        }
+    } else if (otaState == 3) {
+        otaReply("err", ota.why);
+        otaState = 0;
+        lastTouchMs = millis();
+        uiDirty = true;
+    } else if (otaState == 2) {
+        if (!ota.doneAt) {
+            otaReply("prog", nullptr, 100);
+            otaReply("done");
+            ota.doneAt = millis();
+        } else if (millis() - ota.doneAt > 1200) {
+            Serial.flush();
+            wsc.stop();
+            ESP.restart();
+        }
+    }
+}
+
 void onLine(char* line, int len)
 {
     static const char AU[] = "{\"t\":\"au\",\"d\":\"";
@@ -1053,8 +1309,12 @@ void onLine(char* line, int len)
         cp(s->name, sizeof(s->name), d["name"] | "?");
         cp(s->state, sizeof(s->state), st);
         if (!wasWorking && !strcmp(st, "working") && voice == VS_IDLE && askCount == 0) actWork();
-    } else if (!strcmp(t, "ask"))
-        onAsk(d);
+    } else if (!strcmp(t, "ask")) {
+        if (otaState)
+            sendSimple("answer", d["id"] | "", "choice", "pc");  // 升级期间不显示卡片，让它回电脑处理
+        else
+            onAsk(d);
+    }
     else if (!strcmp(t, "note"))
         onNote(d);
     else if (!strcmp(t, "cancel")) {
@@ -1071,6 +1331,8 @@ void onLine(char* line, int len)
         onSet(d);
     else if (!strcmp(t, "wifi"))
         onWifi(d);
+    else if (!strcmp(t, "ota"))
+        onOta(d);
     else if (!strcmp(t, "dbg"))
         runDebug(d);
 }
@@ -1320,6 +1582,12 @@ void tickNet()
             // /pair 每个来源每分钟只许连 3 次（被拒的也算），所以配对隔 35 秒以上才重试
             wsNextTry = millis() + (needPair ? 35000 : 8000);
             if (pcState == PC_IDLE) pcState = PC_SEARCH;
+            if (everUsb) {  // 诊断：USB 用过之后为什么又去连 Wi-Fi
+                usbDiag.jobs++, usbDiag.jobAtMs = millis();
+                usbDiag.jobRxAge = (int32_t)(millis() - lastUsbRxMs);
+                usbDiag.jobGoneMs = usbGoneFlag ? (int32_t)(millis() - usbGoneSince) : -1;
+                usbDiag.jobPlug = Serial.isPlugged();
+            }
             startNetJob(needPair);
         }
     }
@@ -2961,8 +3229,28 @@ void pushCanvas()
     }
 }
 // force：不管有没有变化都整屏重画（截屏用）
+void drawOta()
+{
+    int pct = otaState == 2 ? 100 : ota.size ? (int)((uint64_t)ota.got * 100 / ota.size) : 0;
+    if (pct == ota.shownPct) return;
+    ota.shownPct = pct;
+    cv.fillScreen(C_BG);
+    char b[24];
+    snprintf(b, sizeof(b), "%d%%", pct);
+    txt(otaState == 2 ? "升级完成，正在重启" : "正在升级", 160, 70, F_L, C_FG, middle_center);
+    txt(b, 160, 118, F_N24, C_FG, middle_center);
+    cv.fillSmoothRoundRect(40, 152, 240, 10, 5, C_TRACK);
+    if (pct > 0) cv.fillSmoothRoundRect(40, 152, max(10, 240 * pct / 100), 10, 5, C_OK);
+    txt("请不要断电，也不要拔掉电源线", 160, 196, F_S, C_SUB, middle_center);
+    cv.pushSprite(0, 0);
+}
 void render(bool force = false)
 {
+    if (otaState == 1 || otaState == 2) {  // 升级时整屏只显示进度
+        if (force) ota.shownPct = -1;
+        drawOta();
+        return;
+    }
     static int prevKey = -1, prevSig = -1;
     static uint32_t lastFull = 0;
     uint32_t now = millis();
@@ -3097,11 +3385,14 @@ void tickWake()
             int pre = snprintf(line, sizeof(line), "{\"t\":\"pcm\",\"i\":%d,\"d\":\"", i);
             size_t out = 0;
             mbedtls_base64_encode((unsigned char*)line + pre, sizeof(line) - pre - 4, &out, (const unsigned char*)(wkRec + i), n * 2);
-            memcpy(line + pre + out, "\"}\n", 3);
-            Serial.write((const uint8_t*)line, pre + out + 3);
+            memcpy(line + pre + out, "\"}", 2);
+            replyWs = wkRecWs;
+            replyLine(line, pre + out + 2);
             if ((i / 320) % 8 == 7) delay(4);
         }
-        Serial.printf("{\"t\":\"pcm\",\"end\":%d}\n", wkRecLen);
+        replyWs = wkRecWs;
+        replyLine(line, snprintf(line, sizeof(line), "{\"t\":\"pcm\",\"end\":%d}", wkRecLen));
+        replyWs = false;
         wkRecLen = wkRecPos = 0;
     }
     if (!wakeHit) return;
@@ -3261,19 +3552,21 @@ void pollTouch()
 void sendShot(bool lcd = false)
 {
     static uint16_t row[320];
-    static unsigned char b64[900];
+    static char ln[940];
     for (int y = 0; y < 240; y++) {
         if (lcd)
             M5.Display.readRect(0, y, 320, 1, (lgfx::rgb565_t*)row);
         else
             for (int x = 0; x < 320; x++) row[x] = cv.readPixel(x, y);
+        int pre = snprintf(ln, sizeof(ln), "{\"t\":\"shot\",\"y\":%d,\"d\":\"", y);
         size_t out = 0;
-        mbedtls_base64_encode(b64, sizeof(b64), &out, (unsigned char*)row, sizeof(row));
-        Serial.printf("{\"t\":\"shot\",\"y\":%d,\"d\":\"", y);
-        Serial.write(b64, out);
-        Serial.print("\"}\n");
+        mbedtls_base64_encode((unsigned char*)ln + pre, sizeof(ln) - pre - 3, &out, (unsigned char*)row, sizeof(row));
+        ln[pre + out] = '"', ln[pre + out + 1] = '}';
+        replyLine(ln, pre + out + 2);
+        if (replyWs && !wsUp) return;  // 发到一半连接断了
     }
-    Serial.print("{\"t\":\"shot\",\"end\":1}\n");
+    static const char END[] = "{\"t\":\"shot\",\"end\":1}";
+    replyLine(END, sizeof(END) - 1);
 }
 void runDebug(JsonDocument& d)
 {
@@ -3281,12 +3574,31 @@ void runDebug(JsonDocument& d)
     JsonDocument r;
     r["t"] = "dbg";
     r["cmd"] = c;
+    replyWs = !lineFromUsb;
+    if (replyWs) {
+        // Wi-Fi 上来的调试命令：能应答授权卡片、能改 Wi-Fi 或配对的一律不认，只认 USB。
+        // hold 等于按住"允许"；keys / kbpress / wifipage 能在 Wi-Fi 子页面里输入和确认；
+        // tap 在授权卡片显示时、或在 Wi-Fi 子页面里时同样拒绝。
+        const char* err = !strcmp(c, "hold") || !strcmp(c, "keys") || !strcmp(c, "kbpress") || !strcmp(c, "wifipage") ? "usb-only"
+                          : !strcmp(c, "tap") && (askCount > 0 || (view == V_SETTINGS && wifiPage))                    ? "usb-only"
+                                                                                                                         : nullptr;
+        if (err) {
+            r["err"] = err;
+            static char eb[96];
+            replyLine(eb, serializeJson(r, eb, sizeof(eb)));
+            replyWs = false;
+            return;
+        }
+    }
+    if (otaState && strcmp(c, "") && strcmp(c, "info") && strcmp(c, "shot") && strcmp(c, "lcdshot")) c = "info";  // 升级期间只许看，不许动
     if (!strcmp(c, "shot")) {
         render(true);
         sendShot();
+        replyWs = false;
         return;
     } else if (!strcmp(c, "lcdshot")) {
         sendShot(true);
+        replyWs = false;
         return;
     } else if (!strcmp(c, "tap"))
         onTap(d["x"] | 0, d["y"] | 0);
@@ -3395,7 +3707,7 @@ void runDebug(JsonDocument& d)
     } else if (!strcmp(c, "wakerec")) {  // 把接下来 s 秒（1..6）喂给检测器的声音录下来，录完以 {"t":"pcm"} 行发回
         int n = constrain(d["s"] | 3, 1, 6) * 16000;
         if (!wkRec) wkRec = (int16_t*)heap_caps_malloc(6 * 16000 * 2, MALLOC_CAP_SPIRAM);
-        if (wkRec && !wkRecLen) wkRecPos = 0, wkRecLen = n;
+        if (wkRec && !wkRecLen) wkRecPos = 0, wkRecLen = n, wkRecWs = replyWs;
         r["rec"] = wkRec ? n : 0;
     } else if (!strcmp(c, "wakehit"))  // 假装听到了唤醒词
         wakeHit = true;
@@ -3446,6 +3758,11 @@ void runDebug(JsonDocument& d)
     r["online"] = online();
     r["vol"] = cfg.vol;
     r["usb"] = usbActive();
+    {
+        JsonObject o = r["usbd"].to<JsonObject>();
+        o["gl"] = usbDiag.glitches, o["maxGone"] = usbDiag.maxGoneMs, o["jobs"] = usbDiag.jobs;
+        if (usbDiag.jobs) o["at"] = usbDiag.jobAtMs, o["rxAge"] = usbDiag.jobRxAge, o["gone"] = usbDiag.jobGoneMs, o["plug"] = usbDiag.jobPlug;
+    }
     r["wifi"] = (int)WiFi.status();
     r["ws"] = wsUp;
     {  // Wi-Fi 与配对的状态。不含密码和密钥
@@ -3469,11 +3786,24 @@ void runDebug(JsonDocument& d)
     r["rus"] = renderUs;
     r["dus"] = drawUs;
     for (uint32_t v : faceUs) r["fus"].add(v);
+    {
+        JsonObject o = r["ota"].to<JsonObject>();
+        const esp_partition_t* run = esp_ota_get_running_partition();
+        o["part"] = run ? run->label : "?";
+        o["state"] = otaState;
+        if (otaPendingVerify) o["pending"] = true;
+        if (otaState) o["got"] = ota.got, o["size"] = ota.size;
+    }
     r["ms"] = millis();
-    sendDoc(r);
+    static char rb[1280];  // info 这一行比较长，单独用大一点的缓冲
+    replyLine(rb, serializeJson(r, rb, sizeof(rb)));
+    replyWs = false;
 }
 
 }  // namespace
+
+// Arduino 核心默认一启动就把新固件标成"已确认"。这里改成等连上电脑再确认（见 tickOta），否则回滚形同虚设。
+extern "C" bool verifyRollbackLater() { return true; }
 
 void setup()
 {
@@ -3484,6 +3814,11 @@ void setup()
     M5StackChan.Motion.setTorqueEnabled(false);
     M5StackChan.showRgbColor(0, 0, 0);
 
+    {
+        esp_ota_img_states_t st;
+        const esp_partition_t* run = esp_ota_get_running_partition();
+        otaPendingVerify = run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+    }
     prefs.begin("agent", false);
     cfg.bright = prefs.getUChar("bright", 2) & 3;
     cfg.leds = prefs.getBool("leds", true);
@@ -3528,8 +3863,9 @@ void loop()
     M5StackChan.update();
     pollSerial();
     tickNet();
+    tickOta();
     tickProx();
-    pollTouch();
+    if (!otaState) pollTouch();  // 升级期间不理触摸
     tickVoice();
     tickWake();
     {
@@ -3540,7 +3876,7 @@ void loop()
     }
 
     auto& ts = M5StackChan.TouchSensor;
-    if (ts.wasClicked()) headTouched();
+    if (ts.wasClicked() && !otaState) headTouched();
 
     // 授权超时：本地收起，bridge 那边会自行回电脑处理
     while (askCount > 0 && (int32_t)(asks[0].deadline - millis()) < -1500) removeAsk(0);

@@ -6,9 +6,10 @@
  */
 import { readFileSync, statSync } from 'node:fs';
 import type { Bridge, CtlResult } from './bridge.js';
+import type { CtlOta, OtaStartResult } from './ota.js';
 import { MARKER, STATUSLINE_MARKER } from './install.js';
 import type { PairRequestInfo } from './pairing.js';
-import type { Choice, Source } from './protocol.js';
+import { SHOT_H, SHOT_W, type Choice, type Source } from './protocol.js';
 import type { VoiceStatus } from './voice/engine.js';
 
 export const CTL_DEBOUNCE_MS = 100;
@@ -58,6 +59,8 @@ export interface CtlDeps {
   /** 待确认的配对请求，以及应答它。 */
   pairing?: () => PairRequestInfo[];
   pair?: (id: string, allow: boolean) => boolean;
+  /** 无线升级固件（src/ota.ts）。不给就不支持。 */
+  ota?: { start: (path: unknown) => OtaStartResult; state: () => CtlOta };
   debounceMs?: number;
 }
 
@@ -98,6 +101,7 @@ export class CtlHub {
       integrations,
       wifi: { lan: false, mdns: false, ...(this.d.net?.() ?? {}), ...this.d.bridge.wifiState() },
       pairing: (this.d.pairing?.() ?? []).map((p) => ({ id: p.id, code: p.code, name: p.name, addr: p.addr, expiresAt: p.expiresAt })),
+      ota: this.d.ota?.state() ?? { state: 'idle', id: null, pct: null, last: null },
     };
   }
 
@@ -145,6 +149,24 @@ export class CtlHub {
   }
 
   /**
+   * 连接层用这个：要等机器人回复的命令（dbg、shot）返回 Promise，其余的和 command() 一样立即返回。
+   * 调试命令的内容和回复不记日志。
+   */
+  run(req: Record<string, unknown>): Record<string, unknown> | Promise<Record<string, unknown>> {
+    const op = req.op;
+    const oops = (): Record<string, unknown> => ({ t: 'err', op, msg: '内部错误' });
+    if (op === 'dbg') {
+      return this.d.bridge.dbg(req.msg, req.waitMs).then((r) => (r.ok ? { t: 'ok', op, lines: r.lines } : { t: 'err', op, msg: r.msg }), oops);
+    }
+    if (op === 'shot') {
+      return this.d.bridge
+        .shot(req.lcd === true)
+        .then((r) => (r.ok ? { t: 'ok', op, w: SHOT_W, h: SHOT_H, fmt: 'rgb565le', d: r.pixels.toString('base64') } : { t: 'err', op, msg: r.msg }), oops);
+    }
+    return this.command(req);
+  }
+
+  /**
    * 处理一条 ctl 请求。subscribe 由连接层处理（要拿到连接），这里处理其余命令，
    * 返回要回给客户端的一个对象：`{"t":"ok","op":…}` 或 `{"t":"err","op":…,"msg":…}`。
    */
@@ -187,6 +209,11 @@ export class CtlHub {
           if (typeof req.id !== 'string' || !req.id) return done({ ok: false, msg: '缺少 id' });
           if (typeof req.allow !== 'boolean') return done({ ok: false, msg: 'allow 要是 true 或 false' });
           return done(this.d.pair(req.id, req.allow) ? { ok: true } : { ok: false, msg: '没有这条配对请求（可能已超时，或机器人已断开）' });
+        }
+        case 'ota': {
+          if (!this.d.ota) return done({ ok: false, msg: '不支持' });
+          const r = this.d.ota.start(req.path);
+          return r.ok ? { t: 'ok', op, id: r.id, size: r.size, sha256: r.sha256, host: r.host, port: r.port, from: r.from } : { t: 'err', op, msg: r.msg };
         }
         case 'snapshot':
           return this.snapshot();

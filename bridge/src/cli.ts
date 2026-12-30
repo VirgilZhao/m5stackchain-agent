@@ -9,12 +9,13 @@
  *   uninstall  同上，方向相反
  *   service    开机自启（launchd）：install | uninstall | status | restart
  *   wifi-setup 把 Wi-Fi 名称、密码和配对信息经 USB 发给机器人
- *   ctl        给运行中的 bridge 发一条控制请求（调试用）
+ *   ota        无线升级机器人的固件（机器人经 Wi-Fi 来拉）
+ *   ctl        给运行中的 bridge 发一条控制请求（调试用；dbg / shot 是给机器人发调试命令和截屏）
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir, networkInterfaces } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeChat, CodexChat, voiceHookCommand } from './voice/chat.js';
 import { VoiceEngine } from './voice/engine.js';
@@ -26,6 +27,8 @@ import { CtlHub, integrationDetector, type ReloadResult } from './ctl.js';
 import { startHookServer } from './hooks/server.js';
 import { addOurHooks, applyHooks, applyStatusLine, eventsFor, hooksDiff, jsonDiff, removeOurHooks, unwrapStatusLine, wrapStatusLine, type PlanOptions } from './install.js';
 import { log } from './log.js';
+import { OTA_TIMEOUT_MS, OTA_WHY_TEXT, OtaManager, type CtlOta } from './ota.js';
+import { rgb565Png } from './png.js';
 import type { QuotaMsg } from './protocol.js';
 import { ClaudeProvider, readClaudeCredentials } from './providers/claude.js';
 import { ClaudeQuotaStore, parseStatuslineRateLimits } from './providers/claude-store.js';
@@ -269,11 +272,14 @@ async function cmdStart(args: Record<string, string | true>): Promise<void> {
     return { applied: applied.sort(), restart: restart.sort() };
   };
 
+  /** 告诉机器人的本机地址：ws.host 写的是具体地址就用它，否则取本机的局域网地址。 */
+  const advertisedHost = (): string | null => (cfg.ws.host !== '0.0.0.0' && cfg.ws.host !== '::' ? cfg.ws.host : lanAddress());
+
   /** Wi-Fi 配对：密码只在这个函数里经过，不落盘、不进日志。 */
   const wifi = (ssid: string, pass: string, hostArg: string | null) => {
     if (!cfg.ws.enabled) return { ok: false as const, msg: 'WebSocket 没有开启（ws.enabled）' };
     if (isLoopbackHost(cfg.ws.host)) return { ok: false as const, msg: `WebSocket 现在只监听本机（ws.host=${cfg.ws.host}）。先把 config.json 的 ws.host 改成 0.0.0.0 并重启 bridge` };
-    const host = hostArg ?? (cfg.ws.host !== '0.0.0.0' && cfg.ws.host !== '::' ? cfg.ws.host : lanAddress());
+    const host = hostArg ?? advertisedHost();
     if (!host) return { ok: false as const, msg: '没找到本机的局域网地址，用 --host 指定' };
     const key = loadPairingKey(true)!;
     const r = bridge.sendWifi({ t: 'wifi', ssid, pass, host, port: cfg.ws.port, key });
@@ -285,7 +291,20 @@ async function cmdStart(args: Record<string, string | true>): Promise<void> {
   const mdnsOn = lan && cfg.ws.mdns;
   const pairing = new PairingManager({ key: () => loadPairingKey(true)!, onChange: () => hub?.notify(), log: (m) => log('pair', m) });
 
+  // 无线升级：机器人经 Wi-Fi 来这个端口拉固件，所以也要监听局域网。
+  const ota = new OtaManager({
+    link: () => bridge.primaryLink(),
+    send: (linkId, msg) => bridge.sendTo(linkId, msg),
+    pendingAsks: () => bridge.status().pendingAsks,
+    voiceBusy: () => (voice?.status().state ?? 'idle') !== 'idle',
+    net: () => ({ enabled: cfg.ws.enabled, lan, host: lan ? advertisedHost() : null, port: cfg.ws.port }),
+    log: (m) => log('ota', m),
+    onChange: () => hub?.notify(),
+  });
+  bridge.setOta(ota);
+
   hub = new CtlHub({
+    ota,
     net: () => ({ lan, mdns: mdnsOn }),
     pairing: () => pairing.list(),
     pair: (id, allow) => pairing.answer(id, allow),
@@ -317,7 +336,7 @@ async function cmdStart(args: Record<string, string | true>): Promise<void> {
   if (cfg.serial.path) transports.push(new SerialTransport(cfg.serial.path, cfg.serial.baud, undefined, undefined, (m) => log('serial', m)));
   if (cfg.ws.enabled) {
     const key = loadPairingKey(true)!;
-    const wsOpts: ConstructorParameters<typeof WsTransport>[0] = { host: cfg.ws.host, port: cfg.ws.port, key, log: (m) => log('ws', m), pairing, lan };
+    const wsOpts: ConstructorParameters<typeof WsTransport>[0] = { host: cfg.ws.host, port: cfg.ws.port, key, log: (m) => log('ws', m), pairing, lan, firmware: ota };
     if (mdnsOn) {
       wsOpts.mdns = new DnsSdAdvertiser();
       log('ws', 'mDNS 广播 _stackchan-agent._tcp');
@@ -353,6 +372,7 @@ async function cmdStart(args: Record<string, string | true>): Promise<void> {
       () => poller?.stop(),
       () => voice?.stop(),
       () => pairing.stop(),
+      () => ota.stop(),
       () => hub?.stop(),
       () => bridge.stop(),
       () => server.close(),
@@ -613,6 +633,7 @@ function ctlRequest(req: Record<string, unknown>, timeoutMs = 5000): Promise<Rec
 async function cmdCtl(rest: string[], args: Record<string, string | true>): Promise<void> {
   const first = rest[0];
   if (!first) return usage();
+  if (first === 'dbg' || first === 'shot') return cmdCtlDebug(first, rest.slice(1), args);
   let req: Record<string, unknown>;
   if (first.startsWith('{')) req = JSON.parse(first) as Record<string, unknown>;
   else {
@@ -653,6 +674,138 @@ async function cmdCtl(rest: string[], args: Record<string, string | true>): Prom
       process.exitCode = 1;
     });
     sock.on('close', () => resolve());
+  });
+}
+
+/** `ctl dbg '<json>' [--wait 毫秒]` 和 `ctl shot <out.png> [--lcd]`：经 bridge 给机器人发调试命令。 */
+async function cmdCtlDebug(op: 'dbg' | 'shot', rest: string[], args: Record<string, string | true>): Promise<void> {
+  const bad = (msg: string): void => {
+    console.log(msg);
+    process.exitCode = 1;
+  };
+  let req: Record<string, unknown>;
+  let timeoutMs: number;
+  let out = '';
+  if (op === 'dbg') {
+    let msg: unknown;
+    try {
+      msg = JSON.parse(rest[0] ?? '');
+    } catch {
+      return bad(`用法: stackchan-agent ctl dbg '{"cmd":"info"}' [--wait 毫秒]`);
+    }
+    const waitMs = typeof args.wait === 'string' && Number.isFinite(Number(args.wait)) ? Number(args.wait) : 2000;
+    req = { op, msg, waitMs };
+    timeoutMs = waitMs + 5000;
+  } else {
+    out = rest.find((a) => !a.startsWith('--')) ?? (typeof args.lcd === 'string' ? args.lcd : '');
+    if (!out) return bad('用法: stackchan-agent ctl shot <out.png> [--lcd]');
+    req = { op, lcd: 'lcd' in args };
+    timeoutMs = 20_000;
+  }
+  let r: Record<string, unknown>;
+  try {
+    r = await ctlRequest(req, timeoutMs);
+  } catch {
+    return bad(`bridge 没有在运行，或没有回复（${socketPath()}）`);
+  }
+  if (r.t !== 'ok') return bad(`没有完成: ${typeof r.msg === 'string' ? r.msg : '未知错误'}`);
+  if (op === 'dbg') {
+    const lines = Array.isArray(r.lines) ? (r.lines as unknown[]) : [];
+    for (const l of lines) console.log(JSON.stringify(l));
+    if (lines.length === 0) console.log('（没有收到回复）');
+    return;
+  }
+  const w = Number(r.w);
+  const h = Number(r.h);
+  writeFileSync(out, rgb565Png(Buffer.from(String(r.d), 'base64'), w, h));
+  console.log(`已保存 ${out}（${w}×${h}）`);
+}
+
+// ---- 无线升级 ----
+
+/**
+ * `ota <firmware.bin>`：把固件路径交给运行中的 bridge，然后订阅快照看进度，
+ * 直到机器人重启回来（打印新旧版本号）或失败（退出码非零）。
+ */
+async function cmdOta(rest: string[]): Promise<void> {
+  const file = rest.find((a) => !a.startsWith('--'));
+  if (!file) {
+    console.log('用法: stackchan-agent ota <firmware.bin>');
+    process.exitCode = 1;
+    return;
+  }
+  const path = resolvePath(file);
+  if (!existsSync(path)) {
+    console.log(`找不到固件文件: ${path}`);
+    process.exitCode = 1;
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const sock = connect(socketPath());
+    let buf = '';
+    let id: number | null = null;
+    let lastPct = -1;
+    let rebooting = false;
+    let ended = false;
+    const tty = process.stdout.isTTY;
+    const end = (code: number, msg?: string): void => {
+      if (ended) return;
+      ended = true;
+      clearTimeout(timer);
+      if (tty && lastPct >= 0 && !rebooting) process.stdout.write('\n');
+      if (msg) console.log(msg);
+      process.exitCode = code;
+      sock.destroy();
+      resolve();
+    };
+    const timer = setTimeout(() => end(1, '超时：一直没有等到结果'), OTA_TIMEOUT_MS + 15_000);
+    const onMsg = (m: Record<string, unknown>): void => {
+      if (m.t === 'err') {
+        return end(1, `没有开始升级: ${typeof m.msg === 'string' ? m.msg : '未知错误'}`);
+      }
+      if (m.t === 'ok' && m.op === 'ota') {
+        id = Number(m.id);
+        console.log(`固件 ${path}（${String(m.size)} 字节，sha256 ${String(m.sha256).slice(0, 12)}…）`);
+        console.log(`机器人当前固件 ${typeof m.from === 'string' ? m.from : '未知'}，从 ${String(m.host)}:${String(m.port)} 下载`);
+        sock.write(JSON.stringify({ kind: 'ctl', op: 'subscribe' }) + '\n');
+        return;
+      }
+      if (m.t !== 'state' || id === null) return;
+      const o = m.ota as CtlOta | undefined;
+      if (!o) return;
+      if (o.last && o.last.id === id) {
+        if (o.last.ok) return end(0, `升级完成：固件 ${o.last.from ?? '未知'} → ${o.last.to ?? '未知'}`);
+        const why = o.last.why ?? 'unknown';
+        return end(1, `升级失败: ${OTA_WHY_TEXT[why] ?? why}（${why}）`);
+      }
+      if (o.id !== id) return;
+      if (o.state === 'downloading' && o.pct !== null && o.pct !== lastPct) {
+        lastPct = o.pct;
+        process.stdout.write(tty ? `\r下载并写入 ${String(o.pct).padStart(3)}%` : `下载并写入 ${o.pct}%\n`);
+      } else if (o.state === 'rebooting' && !rebooting) {
+        if (tty && lastPct >= 0) process.stdout.write('\n');
+        rebooting = true;
+        console.log('校验通过，机器人正在重启，等它重新上线…');
+      }
+    };
+    sock.setEncoding('utf8');
+    sock.on('connect', () => sock.write(JSON.stringify({ kind: 'ctl', op: 'ota', path }) + '\n'));
+    sock.on('data', (c: string) => {
+      buf += c;
+      for (;;) {
+        const i = buf.indexOf('\n');
+        if (i < 0) break;
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        try {
+          onMsg(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          // 不是 JSON，忽略
+        }
+      }
+    });
+    sock.on('error', () => end(1, id === null ? `bridge 没有在运行（${socketPath()}）` : '和 bridge 的连接断了，不知道升级结果'));
+    sock.on('close', () => end(1, '和 bridge 的连接断了，不知道升级结果'));
   });
 }
 
@@ -833,7 +986,10 @@ function usage(): void {
                  --dry-run           只打印要做的事
   wifi-setup   读 Wi-Fi 名称和密码，连同本机地址和配对密钥经 USB 发给机器人（需要 bridge 在运行）
                  --ssid <名称>  --host <本机局域网地址>  --enable-lan（让 WebSocket 监听局域网）
+  ota <固件.bin>  无线升级机器人的固件：机器人经 Wi-Fi 来这台电脑下载（需要 bridge 在运行并监听局域网）
   ctl          给运行中的 bridge 发一条控制请求：ctl subscribe | refresh | reload | snapshot | wifi-scan | wifi-clear
+                 ctl dbg '<json>' [--wait 毫秒]   给机器人发一条调试命令，打印它的回复
+                 ctl shot <out.png> [--lcd]      截机器人的屏幕存成 PNG（--lcd：读回面板上实际显示的内容）
                  ctl pair --id p1 --allow true|false
                  ctl answer --id q1 --choice allow；ctl set --key vol --value 3`);
 }
@@ -856,6 +1012,8 @@ async function main(): Promise<void> {
       return cmdService(rest[0], parseArgs(rest.slice(1)));
     case 'wifi-setup':
       return cmdWifiSetup(args);
+    case 'ota':
+      return cmdOta(rest);
     case 'ctl':
       return cmdCtl(rest, parseArgs(rest.slice(1)));
     default:

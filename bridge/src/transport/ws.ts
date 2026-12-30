@@ -1,8 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { LineSplitter } from '../protocol.js';
+import type { FirmwareSource } from '../ota.js';
 import type { PairConn, PairingManager } from '../pairing.js';
 import type { Link, LinkHandler, Transport } from './link.js';
 import { NoopAdvertiser, type MdnsAdvertiser } from './mdns.js';
@@ -60,6 +61,10 @@ export interface WsOptions {
   pairing?: PairingManager;
   /** 是否在监听局域网；`/pair` 只在这时开放。缺省按 host 判断（回环地址 = 否）。 */
   lan?: boolean;
+  /** 无线升级的固件（`GET /fw/<口令>`）。不给就不开放。 */
+  firmware?: FirmwareSource;
+  /** 判断来源地址是不是局域网；缺省用 isLanAddress（测试用）。 */
+  lanCheck?: (addr: string | undefined) => boolean;
 }
 
 /** 同一来源、同一原因的握手失败，这么久之内只记一行日志。 */
@@ -103,9 +108,9 @@ export class WsTransport implements Transport {
    * 握手没成功：记一行日志，带来源地址和原因（不带密钥、不带请求头原文）。
    * 同一来源同一原因一分钟最多一行，免得一直重连的机器人把日志刷满。
    */
-  private logReject(addr: string | undefined, reason: string): void {
+  private logReject(addr: string | undefined, reason: string, what = '握手'): void {
     const from = (addr ?? '?').replace(/^::ffff:/i, '');
-    const key = `${from}|${reason}`;
+    const key = `${from}|${what}|${reason}`;
     const now = Date.now();
     const last = this.rejectLogged.get(key);
     if (last !== undefined && now - last < REJECT_LOG_GAP_MS) return;
@@ -114,7 +119,39 @@ export class WsTransport implements Transport {
       if (this.rejectLogged.size > 200) this.rejectLogged.clear();
     }
     this.rejectLogged.set(key, now);
-    this.log(`握手被拒绝：来自 ${from}，${reason}`);
+    this.log(`${what}被拒绝：来自 ${from}，${reason}`);
+  }
+
+  /**
+   * `GET /fw/<口令>`：机器人来拉固件。和握手一样只接受局域网地址、要配对密钥；
+   * 口令不对、过期或用过回 404。日志里不带口令、密钥和请求路径。
+   */
+  private serveFirmware(req: IncomingMessage, res: ServerResponse, token: string): void {
+    const addr = req.socket.remoteAddress;
+    const deny = (status: number, why: string): void => {
+      this.logReject(addr, `${status} ${why}`, '固件下载');
+      res.writeHead(status, { 'Content-Type': 'text/plain', Connection: 'close' });
+      res.end();
+    };
+    if (!this.isLan(addr)) return deny(403, '来源不是局域网地址');
+    if (!keyMatches(extractKey(req), this.opts.key)) return deny(401, '配对密钥不对或没带');
+    if (req.method !== 'GET') return deny(405, '只支持 GET');
+    const fw = this.opts.firmware?.take(token);
+    if (!fw) return deny(404, '下载口令不对、已过期或已经用过');
+    let finished = false;
+    res.on('finish', () => {
+      finished = true;
+      fw.done(true);
+    });
+    res.on('close', () => {
+      if (!finished) fw.done(false);
+    });
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': fw.data.length, Connection: 'close' });
+    res.end(fw.data);
+  }
+
+  private isLan(addr: string | undefined): boolean {
+    return (this.opts.lanCheck ?? isLanAddress)(addr);
   }
 
   /** 实际监听的端口（配置为 0 时由系统分配，测试用）。 */
@@ -123,7 +160,9 @@ export class WsTransport implements Transport {
   }
 
   async start(handler: LinkHandler): Promise<void> {
-    const http = createServer((_req, res) => {
+    const http = createServer((req, res) => {
+      const m = /^\/fw\/([^/]*)$/.exec(pathOf(req.url));
+      if (m && this.opts.firmware) return this.serveFirmware(req, res, m[1]!);
       res.writeHead(426, { 'Content-Type': 'text/plain' });
       res.end('WebSocket only\n');
     });
@@ -147,7 +186,7 @@ export class WsTransport implements Transport {
         socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
         socket.destroy();
       };
-      if (!isLanAddress(req.socket.remoteAddress)) return reject('403 Forbidden', '来源不是局域网地址');
+      if (!this.isLan(req.socket.remoteAddress)) return reject('403 Forbidden', '来源不是局域网地址');
       const path = pathOf(req.url);
       if (path === '/pair') {
         // 配对入口：不要密钥，但只在监听局域网时开放，并按来源地址限速。

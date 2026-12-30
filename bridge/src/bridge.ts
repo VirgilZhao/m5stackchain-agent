@@ -9,6 +9,9 @@ import {
   type BridgeMsg,
   type Choice,
   type NoteMsg,
+  type OtaReportMsg,
+  SHOT_H,
+  SHOT_W,
   cleanText,
   MAX_BODY_CHARS,
   MAX_TITLE_CHARS,
@@ -46,6 +49,21 @@ interface LinkState {
   /** 机器人回复过心跳 hello：之后启用存活检测。 */
   heartbeatSeen: boolean;
 }
+
+/** 等机器人把一屏截图发完，最多这么久。 */
+export const SHOT_TIMEOUT_MS = 15_000;
+/** 调试命令最多等这么久的回复。 */
+export const DBG_MAX_WAIT_MS = 15_000;
+
+/** 无线升级的处理方（src/ota.ts）。 */
+export interface OtaHandler {
+  onReport(msg: OtaReportMsg): void;
+  onHello(info: { fw: string | null; fresh: boolean }): void;
+}
+
+export type DbgResult = { ok: true; lines: Record<string, unknown>[] } | { ok: false; msg: string };
+/** `pixels`：320×240 个 RGB565 像素（小端），逐行。 */
+export type ShotResult = { ok: true; pixels: Buffer } | { ok: false; msg: string };
 
 /** 语音对话的处理方（src/voice/engine.ts）。bridge 只负责把消息转过去。 */
 export interface VoiceHandler {
@@ -157,6 +175,10 @@ export class Bridge implements LinkHandler {
   /** 语音来的授权卡片的 id。 */
   private readonly voiceAsks = new Set<string>();
   private voiceSession = false;
+  private ota?: OtaHandler;
+  /** 正在等回复的调试命令。 */
+  private readonly dbgWaiters = new Set<Record<string, unknown>[]>();
+  private shotJob?: { rows: Map<number, Buffer>; finish: (r: ShotResult) => void };
 
   constructor(private readonly opts: BridgeOptions) {
     this.now = opts.now ?? Date.now;
@@ -189,6 +211,24 @@ export class Bridge implements LinkHandler {
 
   setVoice(handler: VoiceHandler): void {
     this.voice = handler;
+  }
+
+  setOta(handler: OtaHandler): void {
+    this.ota = handler;
+  }
+
+  /** 给机器人发命令用的那条连接：在线的 USB 串口优先，其次在线的 WebSocket。 */
+  primaryLink(): { id: string; kind: 'serial' | 'ws'; fw: string | null } | null {
+    let pick: LinkState | undefined;
+    for (const st of this.links.values()) {
+      if (!st.online) continue;
+      if (st.link.kind === 'serial') {
+        pick = st;
+        break;
+      }
+      pick ??= st;
+    }
+    return pick ? { id: pick.link.id, kind: pick.link.kind, fw: pick.fw ?? null } : null;
   }
 
   /** 只发给某一条连接（语音用）。连接不在或不可写时返回 false。 */
@@ -246,7 +286,25 @@ export class Bridge implements LinkHandler {
         if (!isReply) this.sendFullState(link, false);
         // 刚上线：问一下它的 Wi-Fi 状态。
         if (!wasOnline) this.send(link, { t: 'wifi' });
+        this.guard('升级', () => this.ota?.onHello({ fw: msg.fw ?? null, fresh: !isReply || !wasOnline }));
         this.changed();
+        break;
+      }
+      case 'ota':
+        this.guard('升级', () => this.ota?.onReport(msg));
+        break;
+      // 调试回复和截屏：只交给正在等它们的命令，不记日志（量大，截屏里还可能有屏幕内容）。没人等就丢掉。
+      case 'dbg':
+        for (const w of this.dbgWaiters) if (w.length < 200) w.push(msg.body);
+        break;
+      case 'shot': {
+        const job = this.shotJob;
+        if (!job) break;
+        if ('end' in msg) job.finish(job.rows.size === SHOT_H ? { ok: true, pixels: Buffer.concat(Array.from({ length: SHOT_H }, (_, y) => job.rows.get(y)!)) } : { ok: false, msg: `截屏不完整：只收到 ${job.rows.size} 行` });
+        else {
+          const row = Buffer.from(msg.d, 'base64');
+          if (row.length === SHOT_W * 2) job.rows.set(msg.y, row);
+        }
         break;
       }
       case 'wifi':
@@ -283,11 +341,81 @@ export class Bridge implements LinkHandler {
 
   /** 语音这一块出任何错都不能影响额度和提示。 */
   private guardVoice(fn: () => void): void {
+    this.guard('语音', fn);
+  }
+
+  private guard(what: string, fn: () => void): void {
     try {
       fn();
     } catch (e) {
-      this.log(`语音处理出错: ${errText(e)}`);
+      this.log(`${what}处理出错: ${errText(e)}`);
     }
+  }
+
+  // ---- 调试命令转发 ----
+
+  /**
+   * 把一条调试命令（`{"t":"dbg",…}`）发给机器人，返回 waitMs 之内收到的 `dbg` 回复。
+   * `hold` 等于在机器人上按住「允许」，能应答授权卡片：机器人经 WebSocket 连着时不转发
+   * （固件自己也会拒绝，这里是第二道）。命令和回复都不记日志。
+   */
+  dbg(body: unknown, waitMs: unknown): Promise<DbgResult> {
+    const no = (msg: string): Promise<DbgResult> => Promise.resolve({ ok: false, msg });
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return no('msg 要是一个 JSON 对象');
+    const b = body as Record<string, unknown>;
+    if (typeof b.cmd !== 'string' || !b.cmd) return no('msg 里要有 cmd');
+    const link = this.primaryLink();
+    if (!link) return no('机器人不在线');
+    if (link.kind === 'ws' && b.cmd.trim().toLowerCase() === 'hold') return no('hold 等于按住「允许」，机器人经 Wi-Fi 连着时不转发；要用就接上 USB');
+    const wait = typeof waitMs === 'number' && Number.isFinite(waitMs) ? Math.min(DBG_MAX_WAIT_MS, Math.max(0, waitMs)) : 2000;
+    let line: string;
+    try {
+      line = encodeLine({ t: 'dbg', body: b });
+    } catch {
+      return no('这条调试命令太长，放不进一行协议消息');
+    }
+    const st = this.links.get(link.id);
+    const lines: Record<string, unknown>[] = [];
+    this.dbgWaiters.add(lines);
+    let sent = false;
+    try {
+      sent = st?.link.send(line) ?? false;
+    } catch {
+      sent = false;
+    }
+    if (!sent) {
+      this.dbgWaiters.delete(lines);
+      return no('没能发给机器人');
+    }
+    return new Promise((resolve) => {
+      const t = setTimeout(() => {
+        this.dbgWaiters.delete(lines);
+        resolve({ ok: true, lines });
+      }, wait);
+      t.unref?.();
+    });
+  }
+
+  /** 截屏：`lcd` 为 true 时让机器人从屏幕面板读回实际显示的内容，否则读画布。 */
+  shot(lcd: boolean): Promise<ShotResult> {
+    if (this.shotJob) return Promise.resolve({ ok: false, msg: '已经有一个截屏在进行' });
+    const link = this.primaryLink();
+    if (!link) return Promise.resolve({ ok: false, msg: '机器人不在线' });
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => job.finish({ ok: false, msg: `截屏超时：只收到 ${job.rows.size} 行` }), SHOT_TIMEOUT_MS);
+      timer.unref?.();
+      const job = {
+        rows: new Map<number, Buffer>(),
+        finish: (r: ShotResult): void => {
+          if (this.shotJob !== job) return;
+          this.shotJob = undefined;
+          clearTimeout(timer);
+          resolve(r);
+        },
+      };
+      this.shotJob = job;
+      if (!this.sendTo(link.id, { t: 'dbg', body: { cmd: lcd ? 'lcdshot' : 'shot' } })) job.finish({ ok: false, msg: '没能发给机器人' });
+    });
   }
 
   isOnline(): boolean {

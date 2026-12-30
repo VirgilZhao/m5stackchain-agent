@@ -105,7 +105,26 @@ export interface WifiMsg {
 }
 /** Wi-Fi 的其他下行消息：查询状态（不带其他字段）、让机器人扫描、让机器人忘掉 Wi-Fi。 */
 export type WifiCmdMsg = { t: 'wifi'; scan?: true; clear?: true };
-export type BridgeMsg = HelloOut | QuotaMsg | SessionMsg | AskMsg | NoteMsg | CancelMsg | AudioMsg | VoiceStateMsg | SetMsg | WifiMsg | WifiCmdMsg;
+/**
+ * 无线升级：让机器人经 Wi-Fi 用 HTTP 来拉固件（`GET http://host:port/path`，带配对密钥）。
+ * `path` 里有一次性的下载口令：打日志时不要带这条消息的内容。
+ */
+export interface OtaStartMsg {
+  t: 'ota';
+  op: 'start';
+  host: string;
+  port: number;
+  path: string;
+  size: number;
+  /** 整个文件的 SHA-256，64 个小写十六进制字符。 */
+  sha256: string;
+}
+/** 调试命令（两个方向都有）：除 `t` 以外的字段原样转发，放在 body 里。 */
+export interface DbgMsg {
+  t: 'dbg';
+  body: Record<string, unknown>;
+}
+export type BridgeMsg = HelloOut | QuotaMsg | SessionMsg | AskMsg | NoteMsg | CancelMsg | AudioMsg | VoiceStateMsg | SetMsg | WifiMsg | WifiCmdMsg | OtaStartMsg | DbgMsg;
 
 export type WifiState = 'up' | 'down' | 'none' | 'saved' | 'cleared';
 export interface WifiNet {
@@ -143,7 +162,10 @@ function parseNets(v: unknown): WifiNet[] | null {
 
 /** 打日志前用：含密码的消息（`wifi`）整条打码。 */
 export function redactLine(line: string): string {
-  return /"t"\s*:\s*"wifi"/.test(line) && /"(pass|key)"\s*:/.test(line) ? '{"t":"wifi",…已打码…}' : line;
+  if (/"t"\s*:\s*"wifi"/.test(line) && /"(pass|key)"\s*:/.test(line)) return '{"t":"wifi",…已打码…}';
+  // 升级消息的 path 里有一次性的下载口令。
+  if (/"t"\s*:\s*"ota"/.test(line) && /"path"\s*:/.test(line)) return line.replace(/("path"\s*:\s*")[^"]*"/, '$1…已打码…"');
+  return line;
 }
 
 // ---- 机器人 → bridge ----
@@ -181,7 +203,15 @@ export interface VoiceOpMsg {
   /** 只在 start 时有意义；缺省为 claude。 */
   target?: Source;
 }
-export type DeviceMsg = HelloIn | AnswerMsg | AckMsg | RefreshMsg | AudioMsg | VoiceOpMsg | CfgMsg | WifiStateMsg | WifiNetsMsg;
+/** 机器人回报升级进度。`why`：busy battery nowifi size http write sha（别的值也原样收下）。 */
+export type OtaReportMsg = { t: 'ota'; op: 'prog'; pct: number } | { t: 'ota'; op: 'err'; why: string } | { t: 'ota'; op: 'done' };
+/** 截屏的一行（320 个 RGB565 像素，小端，base64），或结束标记。 */
+export type ShotMsg = { t: 'shot'; y: number; d: string } | { t: 'shot'; end: true };
+export const SHOT_W = 320;
+export const SHOT_H = 240;
+/** 一行截屏 base64 之后的长度（640 字节 → 856 个字符）。 */
+const SHOT_B64_CHARS = 856;
+export type DeviceMsg = HelloIn | AnswerMsg | AckMsg | RefreshMsg | AudioMsg | VoiceOpMsg | CfgMsg | WifiStateMsg | WifiNetsMsg | OtaReportMsg | DbgMsg | ShotMsg;
 
 /** 去掉换行和控制字符、合并空白，并按字符数截断（超出时以 `…` 结尾）。 */
 export function cleanText(input: unknown, maxChars: number): string {
@@ -239,7 +269,7 @@ function normalize(msg: BridgeMsg): BridgeMsg {
  */
 export function encodeLine(msg: BridgeMsg): string {
   let m = normalize(msg);
-  let line = JSON.stringify(m);
+  let line = m.t === 'dbg' ? JSON.stringify({ ...m.body, t: 'dbg' }) : JSON.stringify(m);
   if ((m.t === 'ask' || m.t === 'note') && byteLen(line) + 1 > MAX_LINE_BYTES) {
     let limit = MAX_BODY_CHARS;
     while (byteLen(line) + 1 > MAX_LINE_BYTES && limit > 8) {
@@ -256,7 +286,7 @@ export function encodeLine(msg: BridgeMsg): string {
 
 /** 编码机器人 → bridge 的消息（模拟器用）。 */
 export function encodeDeviceLine(msg: DeviceMsg): string {
-  const line = JSON.stringify(msg);
+  const line = msg.t === 'dbg' ? JSON.stringify({ ...msg.body, t: 'dbg' }) : 'end' in msg ? '{"t":"shot","end":1}' : JSON.stringify(msg);
   if (byteLen(line) + 1 > MAX_LINE_BYTES) throw new Error('protocol line too long');
   return line + '\n';
 }
@@ -347,9 +377,26 @@ export function decodeDeviceLine(line: string): DeviceMsg | null {
       if (typeof o.target === 'string' && SOURCES.includes(o.target)) msg.target = o.target as Source;
       return msg;
     }
+    case 'ota':
+      if (o.op === 'prog') return isNum(o.pct) ? { t: 'ota', op: 'prog', pct: Math.min(100, Math.max(0, Math.round(o.pct))) } : null;
+      if (o.op === 'err') return { t: 'ota', op: 'err', why: typeof o.why === 'string' && /^[a-z0-9_-]{1,16}$/.test(o.why) ? o.why : 'unknown' };
+      if (o.op === 'done') return { t: 'ota', op: 'done' };
+      return null;
+    case 'dbg':
+      return { t: 'dbg', body: dbgBody(o) };
+    case 'shot':
+      if (o.end === 1 || o.end === true) return { t: 'shot', end: true };
+      if (typeof o.y !== 'number' || !Number.isInteger(o.y) || o.y < 0 || o.y >= SHOT_H) return null;
+      return typeof o.d === 'string' && o.d.length === SHOT_B64_CHARS && B64_RE.test(o.d) ? { t: 'shot', y: o.y, d: o.d } : null;
     default:
       return null;
   }
+}
+
+function dbgBody(o: Record<string, unknown>): Record<string, unknown> {
+  const body: Record<string, unknown> = { ...o };
+  delete body.t;
+  return body;
 }
 
 /** 解析 bridge 发来的一行（模拟器用）。 */
@@ -409,6 +456,11 @@ export function decodeBridgeLine(line: string): BridgeMsg | null {
       if (typeof o.err === 'string') msg.err = o.err;
       return msg;
     }
+    case 'ota':
+      if (o.op !== 'start' || !isStr(o.host) || !isNum(o.port) || !isStr(o.path) || !isNum(o.size) || typeof o.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(o.sha256)) return null;
+      return { t: 'ota', op: 'start', host: o.host, port: o.port, path: o.path, size: o.size, sha256: o.sha256 };
+    case 'dbg':
+      return { t: 'dbg', body: dbgBody(o) };
     default:
       return null;
   }

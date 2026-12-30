@@ -60,6 +60,8 @@ echo "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":37.4,\"resets_at\":$(
 | `node dist/src/cli.js uninstall --apply-statusline` | 把 `statusLine` 还原成原命令 |
 | `node dist/src/cli.js service install\|uninstall\|status\|restart` | 开机自启（launchd），见[开机自启](#开机自启launchd) |
 | `node dist/src/cli.js wifi-setup` | 把 Wi-Fi 信息和配对密钥经 USB 发给机器人，见[Wi-Fi 配对](#wi-fi-配对) |
+| `node dist/src/cli.js ota <固件.bin>` | 无线升级机器人的固件，见[无线升级固件](#无线升级固件) |
+| `node dist/src/cli.js ctl dbg '<json>'`、`ctl shot <out.png>` | 经 bridge 给机器人发调试命令、截屏，见[调试命令转发](#调试命令转发) |
 | `node dist/src/cli.js ctl <op>` | 给运行中的 bridge 发一条控制请求，调试用，见[控制协议](#控制协议) |
 
 #### 写入 hooks（`--apply-hooks --agent claude|codex`）
@@ -276,10 +278,13 @@ node dist/src/cli.js service uninstall   # 停止并删除 plist
 | `src/providers/claude-store.ts` | 合并 Claude 额度的两个来源并落盘 |
 | `src/bridge.ts` | 核心：持有全部状态，广播给各连接，处理机器人消息 |
 | `src/ctl.ts` | 控制通道：快照、订阅与去抖、各条命令、集成安装状态的检测 |
+| `src/ota.ts` | 无线升级：读固件、一次性下载口令、进度和结果的状态机 |
+| `src/png.ts` | 把机器人的截屏（RGB565）编码成 PNG |
 | `src/service.ts` | launchd 用户代理的 plist、`install.json`、launchctl 调用 |
 | `src/transport/serial.ts`、`ws.ts`、`mdns.ts` | 串口、WebSocket、mDNS 广播接口 |
 | `src/sim/sim.ts` | 终端模拟器 |
 | `src/sim/voice-client.ts` | 模拟器的语音测试：用文件当麦克风，收集下行文字和音频 |
+| `src/sim/ota-client.ts` | 模拟器的无线升级：照 `ota start` 去拉固件、核对、回报进度 |
 | `src/cli.ts`、`install.ts` | 命令行、install 的 diff 计算、`--apply-hooks` / `--apply-statusline` 的写入 |
 | `src/voice/frames.ts` | 音频帧编解码、切帧、wav 读写 |
 | `src/voice/vad.ts` | 静音检测（断句） |
@@ -378,7 +383,8 @@ bridge 立刻回一条完整快照；此后任何状态变化都再推一条**�
  "settings":{"dnd":false,"vol":4,"known":true,"macApproval":true,"remoteApprove":true},
  "integrations":{"claudeHooks":true,"codexHooks":false,"statusline":true},
  "wifi":{"lan":true,"mdns":true,"robot":{"state":"up","ssid":"Home","ip":"192.168.1.37"},"nets":[{"ssid":"Home","rssi":-52,"lock":true}],"scanning":false},
- "pairing":[{"id":"p1","code":"4821","name":"stackchan","addr":"192.168.1.37","expiresAt":1798512050}]}
+ "pairing":[{"id":"p1","code":"4821","name":"stackchan","addr":"192.168.1.37","expiresAt":1798512050}],
+ "ota":{"state":"idle","id":null,"pct":null,"last":{"id":1,"ok":true,"why":null,"from":"0.3.0","to":"0.4.0","at":1798598147}}}
 ```
 
 （实际是一行，这里为了好读才换行。键的顺序固定如上。）
@@ -405,6 +411,9 @@ bridge 立刻回一条完整快照；此后任何状态变化都再推一条**�
 | `wifi.nets` | 最近一次扫描结果（最多 12 个，机器人已按信号排好）；没扫过是 `null`。扫描超时时保留上一次的结果 |
 | `wifi.scanning` | `wifi-scan` 发出后为 true，收到 `nets` 或 15 秒超时后变 false |
 | `pairing[]` | 待确认的配对请求（见「没有 USB 时的配对」），目前最多一条，没有时是空数组。`addr` 是来源地址，`expiresAt` 是到期时刻（Unix 秒） |
+| `ota.state` | 无线升级：`idle`、`downloading`（机器人在下载并写入）、`rebooting`（机器人报了校验通过，等它重启回来） |
+| `ota.id` / `ota.pct` | 进行中的那次升级的编号（bridge 启动后从 1 数起）和机器人报的百分比；空闲时都是 `null`。`rebooting` 时 `pct` 是 100 |
+| `ota.last` | 上一次升级的结果，没升级过是 `null`（bridge 重启后清空）。`ok` 为 false 时 `why` 是原因：机器人报的 `busy` `battery` `nowifi` `size` `http` `write` `sha`，或 bridge 判定的 `timeout`。`from` / `to` 是升级前后的固件版本（失败时 `to` 为 `null`），`at` 是结束时刻（Unix 秒） |
 
 和主控最初给的约定相比：会话状态名用的是代码里原有的（没有 `input` / `ask` / `done`）；多了 `voice.project`、`settings.known`、`settings.macApproval`、`settings.remoteApprove` 四个字段；其余相同。
 
@@ -421,6 +430,9 @@ bridge 立刻回一条完整快照；此后任何状态变化都再推一条**�
 | `{"kind":"ctl","op":"wifi-scan"}` | 给 USB 上的机器人发 `{"t":"wifi","scan":true}`，`wifi.scanning` 置 true | `ok`；没有 USB 上在线的机器人时 `err` |
 | `{"kind":"ctl","op":"wifi-clear"}` | 给 USB 上的机器人发 `{"t":"wifi","clear":true}` | 同上 |
 | `{"kind":"ctl","op":"pair","id":"p1","allow":true}` | 应答 `pairing` 里的配对请求 | `ok`；`err`：没有这个 id（已超时、机器人已断开、已经答过）、缺 `id`、`allow` 不是布尔值 |
+| `{"kind":"ctl","op":"ota","path":"/绝对路径/firmware.bin"}` | 开始无线升级，见「无线升级固件」。文件由 bridge 进程来读 | `{"t":"ok","op":"ota","id":1,"size":…,"sha256":"…","host":"…","port":8765,"from":"0.3.0"}`（不含下载口令），进度和结果看快照的 `ota`；`err`：见该节 |
+| `{"kind":"ctl","op":"dbg","msg":{"cmd":"info"},"waitMs":2000}` | 把 `{"t":"dbg",…}` 发给机器人，等 `waitMs`（缺省 2000，最多 15000）后回复 | `{"t":"ok","op":"dbg","lines":[…]}`，`lines` 是这段时间里收到的 `dbg` 回复（去掉了 `t`）；`err`：机器人不在线、`msg` 不是带 `cmd` 的对象、`hold` 而机器人经 WebSocket 连着 |
+| `{"kind":"ctl","op":"shot","lcd":false}` | 截屏（`lcd` 为 true 发 `lcdshot`） | `{"t":"ok","op":"shot","w":320,"h":240,"fmt":"rgb565le","d":"<base64>"}`，`d` 是 320×240 个 RGB565 像素（小端，逐行，约 205 KB 的一行）；`err`：不在线、15 秒没收齐、已有一个截屏在进行 |
 | `{"kind":"ctl","op":"snapshot"}` | 只要一条当前快照，不订阅 | 一条 `{"t":"state",…}` |
 
 - `ok` 表示 bridge 已经照做（或已转发），不表示机器人已经生效。`set` 之后快照里的 `settings` **等机器人回 `cfg` 才变**，bridge 不先改。
@@ -553,6 +565,55 @@ bridge → 机器人：
 - **念之前的整理**：去掉 Markdown 记号；代码块、网址、三级以上的路径不念。整理后没有内容的句子跳过。
 - **出错不影响别的**：语音这一块的任何异常都被拦在 `Bridge.guardVoice` 和状态机里，额度和提示照常工作。`voice.enabled = false` 可以整个关掉。
 - **Codex 的收尾**：`codex exec` 在回答完之后还要约 8 秒才退出（0.164.0 实测）。bridge 一见到 `turn.completed` 就当这一轮结束，不等进程退出，所以 `idle` 不会被拖后；但下一句如果在这 8 秒内问，要等上一个进程退出后才启动（不能让两个进程同时动同一个会话），这一句就会慢。
+
+### 无线升级固件
+
+```bash
+node dist/src/cli.js ota /绝对或相对路径/firmware.bin
+```
+
+机器人经 Wi-Fi 用 HTTP 到这台电脑来拉固件，所以 WebSocket 要在监听局域网（`wifi-setup --enable-lan`），机器人也要连着 Wi-Fi。升级命令本身可以经 USB 或 WebSocket 发给机器人（两条都在线时走 USB）。
+
+过程：
+
+1. CLI 把文件的绝对路径经控制通道交给运行中的 bridge（`{"kind":"ctl","op":"ota","path":…}`）。**文件由 bridge 进程来读**；bridge 是 launchd 启动的时候，放在「文稿」「桌面」「下载」里的文件它可能没有权限读，会报「读不了这个固件文件」，换个位置即可。
+2. bridge 把整个文件读进内存，算出大小和 SHA-256，生成一个一次性的下载口令（24 字节随机数的十六进制），给机器人发：
+   `{"t":"ota","op":"start","host":"<本机局域网地址>","port":8765,"path":"/fw/<口令>","size":N,"sha256":"<64 个小写十六进制字符>"}`。
+   `host` 的取法和 `wifi-setup` 一样：`ws.host` 写的是具体地址就用它，是 `0.0.0.0` 就取本机的局域网地址（优先 en0）。
+3. 机器人 `GET http://host:port/fw/<口令>`，带配对密钥（取法和握手完全一样：`Authorization: Bearer <key>`，也认 `X-StackChan-Key` 和 `?key=`）。bridge 回整个文件，带 `Content-Length`，`Connection: close`。不支持 `Range`。
+4. 机器人回报 `{"t":"ota","op":"prog","pct":0..100}`（约每 5% 一次）、`{"t":"ota","op":"err","why":"…"}`、`{"t":"ota","op":"done"}`（校验通过，马上重启）。
+5. 报了 `done` 之后 bridge 等机器人重新上线，把它 `hello` 里的 `fw` 记成新版本。CLI 一路打印进度，最后打印新旧版本号；失败时打印原因并以退出码 1 结束。
+
+下载这一步的规则：
+
+- 只接受局域网来源（否则 403），配对密钥不对 401，不是 `GET` 405，口令不对、过期或用过 404。检查按这个顺序做，所以没有密钥的人试不出口令对不对。
+- 口令 10 分钟过期；**只能用来下载一次**（一次带对了密钥和口令的 `GET` 一开始它就作废，不管这次下载有没有传完）；升级结束（成功、失败、超时）也作废。固件要是下载到一半断了，只能重新运行 `ota`。
+- 被拒绝的下载记一行日志：`[ws] 固件下载被拒绝：来自 <地址>，<状态码> <原因>`，同一来源同一原因一分钟最多一行。日志、快照、`ota` 命令的回复里都没有口令和配对密钥；日志里只有文件大小和 SHA-256 的前 12 位。
+
+不开始的情况（`ota` 回 `err`，什么都不发给机器人）：WebSocket 没开或只监听本机（会提示 `wifi-setup --enable-lan`）、找不到本机的局域网地址、机器人不在线、已经有一个升级在进行、有授权在等应答、语音对话进行中、路径不是绝对路径、文件读不了 / 是空的 / 超过 16 MB。
+
+结束的判断：
+
+- 机器人回 `err` 就是失败；从开始算 5 分钟没有结果（包括报了 `done` 但没等到它回来）算 `timeout`。
+- 报了 `done` 之后，下面任何一种 `hello` 都算「重新上线」：机器人主动发的（不是对心跳的回复）、新连接上的第一个、`fw` 和升级前不一样的、或者 `done` 已经过了 10 秒它还在回心跳（连接一直没断的情况，比如中间隔着串口代理）。
+
+升级进行中 bridge 不拦新的授权卡片和语音（机器人自己会报 `busy`）。
+
+### 调试命令转发
+
+```bash
+node dist/src/cli.js ctl dbg '{"cmd":"info"}'            # 打印机器人回的每一行 dbg（去掉了 "t"）
+node dist/src/cli.js ctl dbg '{"cmd":"mood","v":3}' --wait 500
+node dist/src/cli.js ctl shot out.png                    # 截画布
+node dist/src/cli.js ctl shot out.png --lcd              # 读回面板上实际显示的内容
+```
+
+bridge 占着串口的时候 `firmware/tools/dbg.py` 用不了，这两条命令让调试经 bridge 走（USB 和 WebSocket 都行，两条都在线时走 USB）。
+
+- `dbg`：`msg` 里除 `t` 以外的字段原样发给机器人（`t` 固定成 `dbg`），整行不能超过 1 KB。等 `waitMs` 之后把这期间收到的 `{"t":"dbg",…}` 一并返回；不会提前返回。回复不分是哪条连接来的、也不和某条命令配对：同时发两条调试命令，两边都会看到对方的回复。
+- `shot`：发 `{"t":"dbg","cmd":"shot"}`（`--lcd` 时是 `lcdshot`），收 `{"t":"shot","y":N,"d":"<320 个 RGB565 像素的 base64>"}` 共 240 行和 `{"t":"shot","end":1}`，行可以乱序。少了行就报错，不存半张图。PNG 的像素换算和 `firmware/tools/proxy.py` 的 `png()` 一样（小端 16 位，各通道按整数除法放大到 0–255），用同一屏数据比对过。
+- **`hold` 不经 WebSocket 转发。** `{"cmd":"hold"}` 等于在机器人上按住「允许」，能应答授权卡片。当前用的那条连接是 WebSocket 时 bridge 直接回 `err`，不发给机器人（固件自己也会拒绝，这里是第二道）；经 USB 时照常转发。判断只看 `cmd` 是不是 `hold`（忽略大小写和首尾空白），`tap` 之类模拟触摸的命令照常转发。
+- 机器人发来的 `dbg` / `shot` 行只交给正在等它们的命令，**不进日志**（量大，截屏里可能有屏幕上的内容）；调试命令本身也不记日志。没有命令在等的时候收到这两种行，悄悄丢掉。改之前它们是被当成「不认识的消息」丢掉的，同样不记日志、不报错，所以以前也不会刷日志。固件的其他调试输出（比如 `{"t":"pcm"}`）bridge 不认识，照旧丢弃。
 
 ### 对设计文档第 4 节的补充约定
 
@@ -700,8 +761,13 @@ bridge → 机器人：
 
   瓶颈依次是：对话进程每句冷启动（Claude 约 3 秒，Codex 约 7–9 秒）、识别每句重新加载 1.6 GB 的模型（换回 `base` 是 0.6 秒，但识别差）、第一句的合成。分句流式合成已经有了（出一句念一句）。这次只做了一处改进：Codex 回答完就结束这一轮，不等进程收尾，「说完 → 播完」从 17.5 秒降到 10.6 秒（同一个问题）；紧接着的下一句因为要等上一个进程退出，实测「说完 → 第一帧音频」是 18 秒。要再明显缩短需要常驻的对话进程和常驻的识别服务（`whisper-server`），没有做。
 
+- **无线升级和调试命令转发（2026-12-30）**：`test/ota.test.ts` 16 项，用真的 `Bridge`、`OtaManager`、`WsTransport`（127.0.0.1 临时端口）和真实的 HTTP 请求，机器人用假连接加模拟器的下载代码。覆盖：升级全程；401 / 403 / 404 / 405；口令过期、用过作废、升级失败后作废；`err` 各路径和超时；各种拒绝开始的情况；重新上线的几种判断；`hold` 在 WebSocket 上被拒、在 USB 上转发；截屏收齐 / 少行 / 并发；ctl 通道上的三个操作；协议编解码；日志里没有口令、密钥、调试内容。
+  另外在临时目录里起了真的 bridge 进程（监听本机的局域网地址、随机端口、临时配对密钥）和 `--plain` 模拟器，用 CLI 跑了一遍：`ota`（1.5 MB 的随机文件，模拟器真的拉下来核对 SHA-256，断开重连后版本号变了，CLI 打印新旧版本、退出码 0）、`--ota-fail battery`（打印「电量太低」、退出码 1）、机器人不在线时 `ota`（退出码 1）、`ctl dbg`、`ctl dbg` 发 `hold`（被拒、退出码 1）、`ctl shot --lcd`（存下的 PNG 解出来和 `proxy.py` 的换算逐字节相同）。bridge 和模拟器的输出里没有口令和密钥。
+
 没验证：
 
+- **无线升级没有和真机联调。** 固件端的下载、写分区、校验、重启都没见过；真机下载几 MB 时 `prog` 的节奏、Wi-Fi 差时的表现、重启后多久回来、USB 上的机器人重启时串口是否重新枚举，都要真机确认。模拟器在本机下载是瞬间完成的，所以 CLI 的进度显示只见过 0% 直接到完成。launchd 启动的 bridge 读「文稿」「下载」里的固件文件会不会被系统拦，也没试。
+- **`ctl dbg` / `ctl shot` 没有对真机试过**，尤其是经 WebSocket 时固件是否把 `dbg` 回复和截屏行发回同一条连接（现在的固件是直接往串口打印）。
 - **`--apply-statusline` 我没有在真实的 `~/.claude/settings.json` 上运行**。不过端到端里控制通道的快照显示本机 `integrations` 是 `claudeHooks:true, statusline:true, codexHooks:false`，说明真实配置里这两项已经装了（不是这次装的）。
 - Claude 的语音对话在 2026-12-29 跑通了（见上面「项目模式语音，端到端」），之前「未登录」的记录作废。没验证的是：长回答的逐句流式播放、`speaking` 期间打断。
 - **语音没有和真机联调。** 没验证的包括：真实麦克风的音量和底噪下静音检测的门限是否合适；真机串口上 44 KB/s 双向音频是否丢数据；机器人侧缓冲和播放是否跟得上 bridge 的发送节奏；用户真人说话（而不是 `say` 合成的干净语音）的识别效果。
@@ -735,6 +801,11 @@ bridge → 机器人：
     - `Bash` 的每一条命令都出卡片，包括只读的命令（没法可靠地判断一条命令有没有副作用）。提示语里要求读东西用 `Read` / `Grep` / `Glob`，但模型不一定每次照做。
     - 有卡片在等时只拦这一轮语音自己的 `start`；终端会话的授权卡片在等时，语音照常可以开始（它本来也应答不了卡片）。
     - `claude -p` 续接会话时沿用会话开头的系统提示，所以只读和能动手的会话是分开记的，切换开关后上下文不连续。
+15. 无线升级（2026-12-30 做了电脑侧，固件侧同时在做）：
+    - 下载口令是一次性的，不支持断点续传；固件的 HTTP 客户端如果会先发 `HEAD` 或失败后自动重试，第二次会得到 404。
+    - 升级进行中 bridge 不拦新的授权和语音，靠机器人自己报 `busy`。
+    - 机器人中途自己重启了（没报 `err` 也没报 `done`）只能等 5 分钟超时。
+    - `tap` / `swipe` 这类模拟触摸的调试命令经 WebSocket 照常转发；如果某个页面上点一下就能应答授权，它们和 `hold` 是同一类风险，要不要一起拦由固件侧定。
 14. 设计文档 8.2 节写的控制请求是 `{"t":"ctl",…}`，实际实现按主控的约定是 `{"kind":"ctl",…}`（和 socket 上其他请求一致）。
 6. 每次工具调用都会启动一次 Node 进程来转发事件（约几十毫秒）。Claude Code 侧用 `async: true` 放到后台；Codex 侧的 `async` 没实测，install 计划里保持同步、5 秒超时。
 7. **语音的响应时间**：选 Codex 时从说完到开始念要 7–9 秒，几乎全是 `codex exec` 每次启动加出回答的时间。要明显缩短，需要让对话进程常驻（比如 Codex 的 app-server，或 Claude 的流式输入模式），今晚没有做。Claude 那边是逐字流式的，预计会快一些，但未登录测不了。
@@ -753,4 +824,5 @@ bridge → 机器人：
 5. 写明心跳约定和「机器人发 `hello` 即可要回全部状态」，以及 bridge 的回应不带 `hello`（否则双方会互相 `hello` 不止，实现时踩到过）。
 6. 写明 `cancel` 也用于收起「等待输入」提示，以及未知 id 的 `cancel` 应忽略。
 7. 3.2 节：Codex 的授权可以经 `PermissionRequest` hook 回传；`notify` 在本机已被占用，改用 `Stop` hook。
+9. 补上 `ota`（`start` / `prog` / `err` / `done`）、`dbg`、`shot` 三种消息，以及 `GET /fw/<口令>` 的规则，内容见上面「无线升级固件」「调试命令转发」两节。
 8. 第 6 节（语音）：把上面「语音协议」一节的内容并进去。和主控给的草案相比，实现里多出来、需要固件知道的只有三点：`thinking` 会先来一条不带 `text` 的；新的 `start` 可以直接打断当前回答（bridge 回 `listening`，不回 `idle`）；录音期间 1.5 秒收不到任何 `au` 会被当作机器人那边停了。
