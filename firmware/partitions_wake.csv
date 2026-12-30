@@ -1,0 +1,10 @@
+# 和 default_16MB.csv 相同，只是把末尾没用到的 spiffs 让出 1MB 放唤醒词模型。
+# nvs、otadata、app0、app1 的位置和大小都没变，换这张表不会动已保存的设置和 Wi-Fi。
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x640000,
+app1,     app,  ota_1,   0x650000,0x640000,
+spiffs,   data, spiffs,  0xc90000,0x260000,
+model,    data, spiffs,  0xef0000,0x100000,
+coredump, data, coredump,0xFF0000,0x10000,

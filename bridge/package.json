@@ -1,0 +1,30 @@
+{
+  "name": "stackchan-agent-bridge",
+  "version": "0.1.0",
+  "description": "StackChan Agent Monitor 的电脑端 bridge：取 Claude / Codex 额度、接收 hook 事件，经行协议推给机器人",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "stackchan-agent": "dist/src/cli.js",
+    "stackchan-hook": "dist/src/hook.js",
+    "stackchan-statusline": "dist/src/statusline.js",
+    "stackchan-sim": "dist/src/sim/sim.js"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node --test \"dist/test/**/*.test.js\"",
+    "start": "node dist/src/cli.js start",
+    "sim": "node dist/src/sim/sim.js"
+  },
+  "dependencies": {
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,10 @@
+# 依赖和构建产物
+node_modules/
+bridge/dist/
+.pio/
+.build/
+macapp/build/
+.DS_Store
+.vscode/
+# 机器人出厂固件备份（16 MB，第三方二进制，只留在本机）
+backup/
