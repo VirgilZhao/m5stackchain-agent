@@ -215,6 +215,19 @@ int batteryPct()
     float v = M5StackChan.getBatteryVoltage();
     return constrain((int)((v - 3.3f) / 0.9f * 100), 0, 100);
 }
+// 供电状态：0 用电池，1 插着电在充，2 插着电已充满。每秒读一次（读电源芯片要走 I2C）。
+// 实测：插电时外部供电约 4.9V、电池电流为负（约 -0.19A）；拔掉后外部供电为 0、电池电流为正。
+int powerState()
+{
+    static uint32_t at = 0;
+    static int st = 0;
+    if (!at || millis() - at > 1000) {
+        at = millis() | 1;
+        int n = M5.Power.getVBUSVoltage() < 4000 ? 0 : M5StackChan.getBatteryCurrent() < -0.03f ? 1 : 2;
+        if (n != st) st = n, uiDirty = true;
+    }
+    return st;
+}
 void sendHello()
 {
     JsonDocument d;
@@ -225,6 +238,7 @@ void sendHello()
     d["dnd"] = cfg.dnd;
     d["link"] = wsUp && !usbActive() ? "wifi" : "usb";
     d["bat"] = batteryPct();
+    d["pwr"] = powerState() == 0 ? "bat" : powerState() == 1 ? "chg" : "full";
     sendDoc(d);
     lastHelloTx = millis();
 }
@@ -1192,7 +1206,7 @@ void onOta(JsonDocument& d)
     const char* sha = d["sha256"] | "";
     uint32_t size = d["size"] | 0u;
     const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
-    bool charging = M5.Power.isCharging() || Serial.isPlugged();
+    bool charging = powerState() != 0;
     const char* why = busyNow || voice != VS_IDLE || askCount > 0 ? "busy"
                       : batteryPct() < 30 && !charging           ? "battery"
                       : WiFi.status() != WL_CONNECTED            ? "nowifi"
@@ -1909,11 +1923,20 @@ void iconBang(int cx, int cy, uint16_t c)
 }
 void iconBattery(int x, int cy, int pct)
 {
-    uint16_t c = pct < 20 ? C_BAD : C_SUB;
-    cv.drawRoundRect(x, cy - 6, 21, 12, 3, C_DIM);
-    cv.fillRect(x + 21, cy - 2, 2, 4, C_DIM);
-    int w = constrain(pct, 0, 100) * 17 / 100;
+    int pw = powerState();  // 插着电：绿色，中间画闪电；充满时填满
+    uint16_t c = pw ? C_OK : pct < 20 ? C_BAD : C_SUB;
+    cv.drawRoundRect(x, cy - 6, 21, 12, 3, pw ? C_OK : C_DIM);
+    cv.fillRect(x + 21, cy - 2, 2, 4, pw ? C_OK : C_DIM);
+    int w = (pw == 2 ? 100 : constrain(pct, 0, 100)) * 17 / 100;
     if (w > 0) cv.fillRoundRect(x + 2, cy - 4, max(w, 2), 8, 1, c);
+    if (pw) {  // 闪电：先画一圈深色描边，再画白色
+        int mx = x + 10;
+        for (int o = 1; o >= 0; o--) {
+            uint16_t k = o ? C_BG : (uint16_t)0xFFFF;
+            cv.fillTriangle(mx + 2, cy - 5 - o, mx - 3 - o, cy + 1, mx + 1, cy + 1, k);
+            cv.fillTriangle(mx - 2, cy + 5 + o, mx + 3 + o, cy - 1, mx - 1, cy - 1, k);
+        }
+    }
 }
 // 页面中部的空状态：图标圆 + 一句话 + 一行说明。kind：0 打盹 1 断线 2 需登录 3 等数据
 void drawEmpty(int cx, int cy, int kind, const char* title, const char* sub)
@@ -3721,6 +3744,9 @@ void runDebug(JsonDocument& d)
     r["psram"] = ESP.getFreePsram();
     r["batV"] = M5StackChan.getBatteryVoltage();
     r["batA"] = M5StackChan.getBatteryCurrent();
+    r["chg"] = (int)M5.Power.isCharging();
+    r["vbus"] = M5.Power.getVBUSVoltage();
+    r["plug"] = Serial.isPlugged();
     r["sx"] = ang.x;
     r["sy"] = ang.y;
     r["ax"] = ax, r["ay"] = ay, r["az"] = az;
@@ -3865,6 +3891,7 @@ void loop()
     tickNet();
     tickOta();
     tickProx();
+    powerState();
     if (!otaState) pollTouch();  // 升级期间不理触摸
     tickVoice();
     tickWake();
