@@ -128,3 +128,7 @@ cd bridge && node dist/src/cli.js service status      # 也有 install / uninsta
 ```
 
 先停掉代理和 bridge。这条恢复命令没有实际执行过；也可以用官方的 M5Burner。
+
+## 许可
+
+本项目的代码以 MIT 协议发布，见 [LICENSE](LICENSE)。第三方内容不在其内，各按自己的许可：动画参考的来源见 [firmware/THIRD_PARTY_NOTICES.md](firmware/THIRD_PARTY_NOTICES.md)；`firmware/models/` 下的唤醒词模型来自乐鑫 ESP-SR，许可见 `firmware/models/LICENSE.esp-sr`；固件里的 Claude、Codex 图标是各自公司的商标。
