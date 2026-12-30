@@ -7,7 +7,7 @@
 - `macapp/`：Mac 菜单栏程序（Swift），详见 [macapp/README.md](macapp/README.md)
 - `backup/stackchan-factory-16MB.bin`：出厂固件的完整备份（2026-12-29 读出）
 
-## 当前状态（2026-12-29 上午）
+## 当前状态（2026-12-30，固件 0.5.1）
 
 机器人上跑的是本项目固件 0.3.0，经 USB 与电脑上的 bridge 连接。菜单栏程序已能连上真实的 bridge。
 
@@ -37,6 +37,9 @@
 
 ### 已知未完成
 
+- **固件版本号**：0.5.0 这个号在 2026-12-30 当天对应过好几版内容（无线升级、电池供电状态、两家状态标签都是在它上面加的）。从 0.5.1 起，每次改动固件都要升版本号。
+- 菜单栏里没有无线升级的入口，升级只能用命令行；脸页两家状态标签的「等你」状态、语音对象切成 Codex 时的排版没看过实际效果。
+
 - **Wi-Fi**：USB 配网和屏幕配网加配对都已在真机上走通（见下面的 Wi-Fi 一节）；Wi-Fi 下的语音和断线重连没测。
 - **机器人屏幕界面**：已重做（Bloub 风格的脸、官方图标、新授权卡片、屏幕配网页面），只看过真机静帧截屏；动画观感、真实手指触摸未验证。
 - **无线升级和调试**（固件 0.5.0 起）：`stackchan-agent ota <firmware.bin>` 让机器人经 Wi-Fi 拉取新固件，校验 SHA-256 后写进空闲槽位并重启；新固件 3 分钟内联系不上电脑会自己回滚。`stackchan-agent ctl dbg '<json>'` 和 `ctl shot <out.png>` 经 bridge 发调试命令和截屏，USB 和 Wi-Fi 都能走。2026-12-30 在真机上用真正的 bridge 升级过一次（约 40 秒，槽位切换成功），之后拔掉 USB 又升级了一次，命令、进度和下载全走 Wi-Fi，也成功；不插 USB 时的截屏和查状态也正常。没测的：升级中途断网、电量低或正在语音时拒绝升级、新固件崩溃时的回滚。唤醒词模型不随固件更新，仍需 USB。经 Wi-Fi 来的调试命令不能应答授权卡片，也不能在 Wi-Fi 页面里输入。
@@ -48,6 +51,8 @@
 
 - **点一下脸** → 额度页；**左右滑** → 详情、会话、设置；10 秒不动回到脸。
 - **摸一下头** → 提示音后说话，停顿约 1 秒。回答播完后会自动再听一轮，不说话就安静结束。脸页左上角点一下可在 Claude / Codex 之间切换。
+- **脸页顶部**：左上角是语音对话的对象；它右边是 Claude 和 Codex 各自的运行状态标签（工作 / 等你 / 空闲），两家同时可见，某一家没有会话时不显示它的标签。
+- **电池图标**（屏幕右下角和菜单栏面板右上角）：插着电源时变绿并带闪电，充电中按当前电量填充，充满后填满；没插电时是灰色，低于 20% 变红。电量百分比按电池电压估算，插电时会偏高十个点左右。菜单栏上的供电状态随心跳更新，最多晚 30 秒。
 - **音量**：设置页「音量」一行的 `-` / `+`，五档，0 为静音。也可以在菜单栏面板里调。
 - **授权**：卡片上按住「允许」0.6 秒，或点「拒绝」「回电脑」；也可以在菜单栏面板里应答。语音不能批准授权。
 - 手工触发一张授权卡片 / 一次「任务完成」：
@@ -85,7 +90,7 @@ cd macapp && ./build.sh && open "build/StackChan Agent.app"
 
 ### 开机自启（已安装，2026-12-29）
 
-bridge 由 launchd 用户代理 `com.stackchan.agent.bridge` 运行：登录时启动，退出后自动拉起，直接打开机器人的串口，日志在 `~/.stackchan-agent/logs/bridge.log`。已验证：安装后机器人连上并取到额度；强杀和普通结束后约 10 秒内自动恢复；`service restart` 可用。电脑重启后是否自动连上没有验证。
+bridge 由 launchd 用户代理 `com.stackchan.agent.bridge` 运行：登录时启动，退出后自动拉起，直接打开机器人的串口，日志在 `~/.stackchan-agent/logs/bridge.log`。已验证：安装后机器人连上并取到额度；强杀和普通结束后约 10 秒内自动恢复；`service restart` 可用。电脑重启后是否自动连上没有验证。服务运行中重装（`service install`）曾经会失败并把服务留在卸掉的状态，2026-12-30 已修（重新注册失败时重试）。
 
 ```bash
 cd bridge && node dist/src/cli.js service status      # 也有 install / uninstall / restart
@@ -113,7 +118,7 @@ cd bridge && node dist/src/cli.js service status      # 也有 install / uninsta
 - Codex 的 hook 已装进 `~/.codex/hooks.json`（8 个事件）。备份：`~/.codex/hooks.json.stackchan-backup-20261229-025117`。移除：`node bridge/dist/src/cli.js uninstall --apply-hooks --agent codex`。
 - `~/.stackchan-agent/config.json`：识别模型改为 `ggml-large-v3-turbo.bin`（约 1.6 GB，已下载到 `~/.stackchan-agent/models/`），识别语言固定中文，额度轮询 180 秒，项目模式语音关闭。
 - 开机自启：`~/Library/LaunchAgents/com.stackchan.agent.bridge.plist`。移除：`node bridge/dist/src/cli.js service uninstall`。
-- **没有**把菜单栏程序注册成登录项（在它的设置里自己开）。
+- 菜单栏程序已注册为登录项（2026-12-30，在它的设置里打开了「登录时启动」）。登录项指向 `macapp/build/StackChan Agent.app`，移动或删除项目目录后会失效。这个开关同时管 bridge 后台服务：关掉它会把后台服务一起卸掉。电脑重启后是否都自动起来没有验证。
 
 ## 恢复出厂固件
 

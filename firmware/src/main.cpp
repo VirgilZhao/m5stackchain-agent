@@ -18,7 +18,7 @@
 #include "blob_shapes.h"
 #include "bloub_anim.h"
 
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.5.1"
 
 namespace {
 
