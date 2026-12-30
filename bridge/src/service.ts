@@ -157,7 +157,12 @@ export function serviceInstall(o: ServiceOptions): boolean {
     return true;
   }
   lc(['bootout', target()]); // 之前装过就先卸掉；没装过会失败，不用管
-  const r = lc(['bootstrap', domain(), plist]);
+  // 服务正在运行时 bootout 之后要过一小会儿才真正卸掉，马上 bootstrap 会失败（Input/output error）：隔半秒重试几次。
+  let r = lc(['bootstrap', domain(), plist]);
+  for (let i = 0; i < 10 && !r.ok && !o.launchctl; i++) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    r = lc(['bootstrap', domain(), plist]);
+  }
   if (!r.ok) {
     print(`launchctl bootstrap 失败: ${r.out}`);
     return false;
