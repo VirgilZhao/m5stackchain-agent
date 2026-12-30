@@ -2321,6 +2321,29 @@ void drawFaceProp(const FaceGeom& g)
     }
 }
 // 左上：语音对象（点这里切换）
+// 某一家（0 claude 1 codex）的会话在干什么：0 没有会话 1 空闲 2 工作中 3 等你（等输入或待授权）
+int srcActivity(int si)
+{
+    int a = 0;
+    for (auto& s : sessions) {
+        if (!s.used || (strcmp(s.src, "codex") == 0) != (si == 1)) continue;
+        int v = !strcmp(s.state, "working") ? 2 : (!strcmp(s.state, "waiting") || !strcmp(s.state, "asking")) ? 3 : 1;
+        a = max(a, v);
+    }
+    return a;
+}
+// 脸页顶部、语音对象药丸右边：两家各一个小标签，同时看到 Claude 和 Codex 的运行情况
+void drawSrcChips(int x)
+{
+    for (int si = 0; si < 2; si++) {
+        int a = srcActivity(si);
+        if (!a) continue;
+        cv.fillSmoothRoundRect(x, 5, 58, 24, 12, C_CARD);
+        drawBadge(x + 13, 17, si, 8);
+        txt(a == 2 ? "工作" : a == 3 ? "等你" : "空闲", x + 25, 18, F_S, a == 2 ? C_OK : a == 3 ? C_WARN : C_DIM);
+        x += 62;
+    }
+}
 void drawFaceTarget()
 {
     const char* name = voiceTarget ? "Codex" : "Claude";
@@ -2328,6 +2351,7 @@ void drawFaceTarget()
     cv.fillSmoothRoundRect(5, 5, w, 24, 12, C_CARD);
     drawBadge(18, 17, voiceTarget, 8);
     txt(name, 31, 18, F_N9, srcColor(voiceTarget));
+    drawSrcChips(5 + w + 4);
 }
 // 右上：语音状态
 void drawVoiceChip(uint32_t t)
@@ -3288,7 +3312,7 @@ void render(bool force = false)
     }
     // 没有经过消息或触摸、自己会变的状态，凑成一个签名来发现变化
     bool face = askCount == 0 && view == V_FACE;
-    int sig = key | (face ? (int)currentMood() << 8 : 0) | (int)voice << 12 | voiceTarget << 14 | (faceCaption() ? 1 : 0) << 15 | (bannerOn() ? 1 : 0) << 16;
+    int sig = key | (face ? (int)currentMood() << 8 : 0) | (int)voice << 12 | voiceTarget << 14 | (faceCaption() ? 1 : 0) << 15 | (bannerOn() ? 1 : 0) << 16 | (face ? srcActivity(0) << 17 | srcActivity(1) << 19 : 0);
     static int prevWifiSig = 0;
     int wsig = askCount == 0 && view == V_SETTINGS ? wifiSig() : 0;
     if (wsig != prevWifiSig) prevWifiSig = wsig, uiDirty = true;
