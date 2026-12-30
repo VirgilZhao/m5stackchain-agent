@@ -44,6 +44,7 @@ interface LinkState {
   online: boolean;
   fw?: string;
   bat?: number;
+  pwr?: 'bat' | 'chg' | 'full';
   lastRxMs: number;
   lastHeartbeatMs: number;
   /** 机器人回复过心跳 hello：之后启用存活检测。 */
@@ -91,6 +92,7 @@ export interface CtlConn {
   online: boolean;
   fw: string | null;
   bat: number | null;
+  pwr: 'bat' | 'chg' | 'full' | null;
 }
 export interface CtlQuota {
   src: Source;
@@ -146,7 +148,7 @@ const fail = (msg: string): CtlResult => ({ ok: false, msg });
 const errText = (e: unknown): string => (e instanceof Error ? e.message : 'error');
 
 export interface BridgeStatus {
-  links: { id: string; kind: string; online: boolean; fw?: string; bat?: number }[];
+  links: { id: string; kind: string; online: boolean; fw?: string; bat?: number; pwr?: string }[];
   quotas: QuotaMsg[];
   sessions: { id: string; src: Source; name: string; state: string }[];
   pendingAsks: number;
@@ -275,6 +277,7 @@ export class Bridge implements LinkHandler {
         st.online = true;
         if (msg.fw !== undefined) st.fw = msg.fw;
         if (msg.bat !== undefined) st.bat = msg.bat;
+        if (msg.pwr !== undefined) st.pwr = msg.pwr;
         this.applyDeviceCfg(msg);
         if (isReply) {
           st.heartbeatSeen = true;
@@ -694,7 +697,7 @@ export class Bridge implements LinkHandler {
   ctlState(): { conns: CtlConn[]; quota: CtlQuota[]; sessions: BridgeStatus['sessions']; asks: CtlAsk[]; settings: CtlSettings } {
     const st = this.status();
     return {
-      conns: [...this.links.values()].map((s) => ({ id: s.link.id, kind: s.link.kind, online: s.online, fw: s.fw ?? null, bat: s.bat ?? null })),
+      conns: [...this.links.values()].map((s) => ({ id: s.link.id, kind: s.link.kind, online: s.online, fw: s.fw ?? null, bat: s.bat ?? null, pwr: s.pwr ?? null })),
       quota: st.quotas.map((q) => ({ src: q.src, win: q.win, stale: q.stale, err: q.err ?? null })),
       sessions: st.sessions,
       asks: this.pending.list().map(({ msg, deadlineMs }) => ({
@@ -723,6 +726,7 @@ export class Bridge implements LinkHandler {
         const l: BridgeStatus['links'][number] = { id: s.link.id, kind: s.link.kind, online: s.online };
         if (s.fw !== undefined) l.fw = s.fw;
         if (s.bat !== undefined) l.bat = s.bat;
+        if (s.pwr !== undefined) l.pwr = s.pwr;
         return l;
       }),
       quotas: [...this.quotas.values()],

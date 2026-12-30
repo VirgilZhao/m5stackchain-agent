@@ -145,7 +145,8 @@ extension BridgeState {
                 kind: JSON.string(c["kind"]) ?? "",
                 online: JSON.bool(c["online"]) ?? false,
                 fw: JSON.string(c["fw"]),
-                bat: JSON.int(c["bat"]).map { min(100, max(0, $0)) }
+                bat: JSON.int(c["bat"]).map { min(100, max(0, $0)) },
+                pwr: JSON.string(c["pwr"])
             )
         }
         quota = JSON.objects(obj["quota"]).compactMap { q in

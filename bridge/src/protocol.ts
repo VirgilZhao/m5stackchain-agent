@@ -174,6 +174,8 @@ export interface HelloIn {
   v: number;
   fw?: string;
   bat?: number;
+  /** 供电：bat 用电池，chg 插着电在充，full 插着电已充满。 */
+  pwr?: 'bat' | 'chg' | 'full';
   /** 机器人当前的音量档位（0–5）和勿扰开关。 */
   vol?: number;
   dnd?: boolean;
@@ -340,6 +342,7 @@ export function decodeDeviceLine(line: string): DeviceMsg | null {
       const msg: HelloIn = { t: 'hello', v: o.v };
       if (typeof o.fw === 'string') msg.fw = o.fw.slice(0, 32);
       if (isNum(o.bat)) msg.bat = o.bat;
+      if (o.pwr === 'bat' || o.pwr === 'chg' || o.pwr === 'full') msg.pwr = o.pwr;
       if (isVol(o.vol)) msg.vol = o.vol;
       if (typeof o.dnd === 'boolean') msg.dnd = o.dnd;
       return msg;

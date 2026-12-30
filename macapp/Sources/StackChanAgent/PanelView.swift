@@ -182,7 +182,7 @@ private struct PanelHeader: View {
             Spacer(minLength: 4)
 
             if let bat = conn?.bat, conn?.online == true {
-                BatteryBadge(percent: bat)
+                BatteryBadge(percent: bat, pwr: conn?.pwr)
             }
         }
         .padding(.horizontal, 3)
@@ -219,6 +219,10 @@ private struct PanelHeader: View {
 
 private struct BatteryBadge: View {
     let percent: Int
+    /// "bat" / "chg" / "full"；nil 表示固件没报。
+    var pwr: String? = nil
+
+    private var plugged: Bool { pwr == "chg" || pwr == "full" }
 
     var body: some View {
         HStack(spacing: 4) {
@@ -228,11 +232,21 @@ private struct BatteryBadge: View {
                 .font(.system(size: 14))
                 .symbolRenderingMode(.hierarchical)
         }
-        .foregroundStyle(percent <= 15 ? Color(nsColor: .systemRed) : .secondary)
-        .help("机器人电量 \(percent)%")
+        .foregroundStyle(plugged ? Color(nsColor: .systemGreen) : percent <= 15 ? Color(nsColor: .systemRed) : .secondary)
+        .help(helpText)
+    }
+
+    private var helpText: String {
+        switch pwr {
+        case "chg": return "机器人电量 \(percent)%，插着电源，充电中"
+        case "full": return "机器人电量 \(percent)%，插着电源，已充满"
+        case "bat": return "机器人电量 \(percent)%，用电池供电"
+        default: return "机器人电量 \(percent)%"
+        }
     }
 
     private var symbol: String {
+        if plugged { return "battery.100percent.bolt" }
         switch percent {
         case ..<13: return "battery.0percent"
         case ..<38: return "battery.25percent"

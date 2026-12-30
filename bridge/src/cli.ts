@@ -430,12 +430,12 @@ async function cmdStatus(args: Record<string, string | true>): Promise<void> {
     console.log(JSON.stringify(st, null, 2));
     return;
   }
-  const links = st.links as { id: string; online: boolean; fw?: string; bat?: number }[];
+  const links = st.links as { id: string; online: boolean; fw?: string; bat?: number; pwr?: string }[];
   console.log('bridge 正在运行');
   console.log(`传输: ${(st.transports as string[]).join('，') || '（无）'}`);
   console.log('连接:');
   if (links.length === 0) console.log('  （没有机器人连接）');
-  for (const l of links) console.log(`  ${l.id} ${l.online ? '在线' : '已连接但未握手'}${l.fw ? ` 固件 ${l.fw}` : ''}${l.bat !== undefined ? ` 电量 ${l.bat}%` : ''}`);
+  for (const l of links) console.log(`  ${l.id} ${l.online ? '在线' : '已连接但未握手'}${l.fw ? ` 固件 ${l.fw}` : ''}${l.bat !== undefined ? ` 电量 ${l.bat}%` : ''}${l.pwr === 'chg' ? '（充电中）' : l.pwr === 'full' ? '（已充满）' : ''}`);
   console.log('额度:');
   const cs = st.claudeSource as { source: string | null; atMs: number } | undefined;
   for (const q of st.quotas as QuotaMsg[]) {

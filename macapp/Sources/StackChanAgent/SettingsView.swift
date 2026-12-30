@@ -234,7 +234,7 @@ private struct GeneralPage: View {
         guard let conn = state.primaryConn, conn.online else { return "不在线" }
         var parts = ["在线", conn.transportName]
         if let fw = conn.fw, !fw.isEmpty { parts.append("固件 \(fw)") }
-        if let bat = conn.bat { parts.append("电量 \(bat)%") }
+        if let bat = conn.bat { parts.append("电量 \(bat)%" + (conn.pwr == "chg" ? "（充电中）" : conn.pwr == "full" ? "（已充满）" : "")) }
         return parts.joined(separator: " · ")
     }
 }

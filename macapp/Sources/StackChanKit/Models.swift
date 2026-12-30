@@ -47,6 +47,10 @@ public struct RobotConn: Equatable, Identifiable, Sendable {
     public var online: Bool
     public var fw: String?
     public var bat: Int?
+    /// 供电："bat" 用电池，"chg" 插着电在充，"full" 插着电已充满；旧固件不报，为 nil。
+    public var pwr: String? = nil
+
+    public var pluggedIn: Bool { pwr == "chg" || pwr == "full" }
 
     public var transportName: String {
         switch kind {

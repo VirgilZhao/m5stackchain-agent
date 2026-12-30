@@ -137,7 +137,7 @@ test('subscribe：立刻收到完整快照，格式与约定一致', async () =>
   assert.deepEqual(s.pairing, []);
   assert.deepEqual(s.ota, { state: 'idle', id: null, pct: null, last: null });
   assert.deepEqual(s.bridge, { version: '9.9.9', pid: 4242, startedAt: 1_800_000_000 });
-  assert.deepEqual(s.conns, [{ id: 'serial#1', kind: 'serial', online: true, fw: '0.2.1', bat: 90 }]);
+  assert.deepEqual(s.conns, [{ id: 'serial#1', kind: 'serial', online: true, fw: '0.2.1', bat: 90, pwr: null }]);
   assert.deepEqual(s.quota, [
     { src: 'claude', win: [{ id: '5h', pct: 33, reset: 1_800_000_100 }], stale: false, err: null },
     { src: 'codex', win: [], stale: true, err: 'auth' },
@@ -348,7 +348,7 @@ test('机器人不在线时 set 回 err；settings.known 在机器人上报之�
   assert.equal(b2.setDevice('vol', 3).ok, false, '连上但没 hello 不算在线');
   b2.onLine(r, '{"t":"hello","v":1,"fw":"x"}');
   assert.equal(b2.ctlState().settings.known, false, '旧固件的 hello 不带 vol / dnd');
-  assert.deepEqual(b2.ctlState().conns, [{ id: 'ws#1', kind: 'ws', online: true, fw: 'x', bat: null }]);
+  assert.deepEqual(b2.ctlState().conns, [{ id: 'ws#1', kind: 'ws', online: true, fw: 'x', bat: null, pwr: null }]);
   assert.equal(b2.setDevice('vol', 3).ok, true);
 });
 
