@@ -304,6 +304,42 @@ public struct PairingRequest: Equatable, Identifiable, Sendable {
     }
 }
 
+/// 无线升级固件的状态（快照里的 `ota` 段）。
+public struct OtaStatus: Equatable, Sendable {
+    /// "idle" / "downloading" / "rebooting"。
+    public var state = "idle"
+    public var pct: Int?
+    /// 上一次升级的结果；没升过为 nil。
+    public var lastOk: Bool?
+    public var lastWhy: String?
+    public var lastFrom: String?
+    public var lastTo: String?
+    public var lastAt: Int?
+
+    public init() {}
+
+    public var busy: Bool { state != "idle" }
+
+    /// 机器人报的失败原因换成人话。
+    public static func reason(_ why: String?) -> String {
+        switch why {
+        case "busy": return "机器人正忙（在语音对话或有待答授权）"
+        case "battery": return "电量低于 30% 且没插电"
+        case "nowifi": return "机器人没连上 Wi-Fi"
+        case "nokey": return "机器人还没配对"
+        case "size": return "固件太大或大小不对"
+        case "args": return "参数不对"
+        case "http": return "下载失败（连不上电脑或中途断开）"
+        case "write": return "写入失败或固件无效"
+        case "sha": return "校验不一致，没有切换固件"
+        case "timeout": return "超时"
+        case "offline": return "机器人掉线了"
+        case let w?: return w
+        case nil: return "未知原因"
+        }
+    }
+}
+
 public struct BridgeState: Equatable, Sendable {
     public var bridge = BridgeInfo()
     public var conns: [RobotConn] = []
@@ -315,6 +351,7 @@ public struct BridgeState: Equatable, Sendable {
     public var integrations = Integrations()
     public var wifi = WifiStatus()
     public var pairing: [PairingRequest] = []
+    public var ota = OtaStatus()
 
     public init() {}
 

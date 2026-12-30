@@ -19,6 +19,8 @@ public enum CtlCommand: Equatable, Sendable {
     case wifiClear
     /// 应答配对请求。
     case pair(id: String, allow: Bool)
+    /// 让机器人无线升级到这个固件文件（绝对路径，bridge 来读）。
+    case ota(path: String)
 
     public var op: String {
         switch self {
@@ -31,6 +33,7 @@ public enum CtlCommand: Equatable, Sendable {
         case .wifi: return "wifi"
         case .wifiClear: return "wifi-clear"
         case .pair: return "pair"
+        case .ota: return "ota"
         }
     }
 
@@ -53,6 +56,8 @@ public enum CtlCommand: Equatable, Sendable {
         case .pair(let id, let allow):
             obj["id"] = id
             obj["allow"] = allow
+        case .ota(let path):
+            obj["path"] = path
         case .subscribe, .refresh, .reload, .wifiScan, .wifiClear:
             break
         }
@@ -69,6 +74,7 @@ extension CtlCommand: CustomStringConvertible, CustomDebugStringConvertible {
         case .wifi(let ssid, _): return "wifi(ssid: \(ssid), pass: <隐去>)"
         case .answer(let id, let choice): return "answer(\(id), \(choice.rawValue))"
         case .pair(let id, let allow): return "pair(\(id), \(allow))"
+        case .ota(let path): return "ota(\(path))"
         case .setDnd(let on): return "set(dnd, \(on))"
         case .setVol(let v): return "set(vol, \(v))"
         case .subscribe, .refresh, .reload, .wifiScan, .wifiClear: return op
@@ -241,6 +247,17 @@ extension BridgeState {
                 addr: JSON.string(p["addr"]) ?? "",
                 expiresAt: max(0, JSON.int(p["expiresAt"]) ?? 0)
             )
+        }
+        if let o = JSON.object(obj["ota"]) {
+            ota.state = JSON.string(o["state"]) ?? "idle"
+            ota.pct = JSON.int(o["pct"]).map { min(100, max(0, $0)) }
+            if let l = JSON.object(o["last"]) {
+                ota.lastOk = JSON.bool(l["ok"])
+                ota.lastWhy = JSON.string(l["why"])
+                ota.lastFrom = JSON.string(l["from"])
+                ota.lastTo = JSON.string(l["to"])
+                ota.lastAt = JSON.int(l["at"])
+            }
         }
         if let i = JSON.object(obj["integrations"]) {
             integrations = Integrations(

@@ -152,6 +152,111 @@ private struct PathValue: View {
     }
 }
 
+// MARK: - 固件无线升级
+
+private struct FirmwareSection: View {
+    @EnvironmentObject var app: AppModel
+    @State private var pending: URL?
+
+    private var ota: OtaStatus { app.state?.ota ?? OtaStatus() }
+    private var conn: RobotConn? { app.state?.primaryConn }
+    private var online: Bool { app.connected && conn?.online == true }
+
+    var body: some View {
+        Section {
+            LabeledContent("当前固件") {
+                Text(online ? (conn?.fw ?? "未知") : "机器人不在线")
+                    .foregroundStyle(.secondary)
+            }
+            if ota.state == "downloading" {
+                LabeledContent("正在升级") {
+                    HStack(spacing: 8) {
+                        ProgressView(value: Double(ota.pct ?? 0), total: 100)
+                            .frame(width: 160)
+                        Text("\(ota.pct ?? 0)%")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if ota.state == "rebooting" {
+                LabeledContent("正在升级") {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("校验通过，机器人正在重启…").foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                LabeledContent("无线升级") {
+                    HStack(spacing: 8) {
+                        if let built = app.builtFirmware {
+                            Button("用刚编译的固件") { pending = built }
+                                .help(built.path)
+                        }
+                        Button("选择文件…") { choose() }
+                    }
+                    .disabled(!online)
+                }
+                if let line = lastLine {
+                    LabeledContent("上次升级") {
+                        Text(line.text)
+                            .foregroundStyle(line.isError ? Color(nsColor: .systemRed) : .secondary)
+                    }
+                }
+            }
+            if let n = app.otaNotice {
+                Text(n.text)
+                    .font(.callout)
+                    .foregroundStyle(n.isError ? Color(nsColor: .systemRed) : .secondary)
+            }
+        } header: {
+            Text("固件")
+        } footer: {
+            Footnote("机器人经 Wi-Fi 从这台电脑下载固件，校验后重启，约 40 秒。需要机器人连着 Wi-Fi 并已配对；升级期间不要断电。新固件 3 分钟内联系不上电脑会自己退回旧版本。")
+        }
+        .confirmationDialog("把机器人升级到这个固件？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { url in
+            Button("升级") {
+                app.startOta(path: url.path)
+                pending = nil
+            }
+            Button("取消", role: .cancel) { pending = nil }
+        } message: { url in
+            Text("\(url.lastPathComponent)，\(Self.describe(url))\n当前固件 \(conn?.fw ?? "未知")。")
+        }
+    }
+
+    private var lastLine: (text: String, isError: Bool)? {
+        guard let ok = ota.lastOk else { return nil }
+        let when = ota.lastAt.map { " · " + Self.clock($0) } ?? ""
+        if ok { return ("成功：\(ota.lastFrom ?? "?") → \(ota.lastTo ?? "?")\(when)", false) }
+        return ("失败：\(OtaStatus.reason(ota.lastWhy))\(when)", true)
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.title = "选择固件文件"
+        panel.allowedContentTypes = [.init(filenameExtension: "bin") ?? .data]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if let dir = app.builtFirmware?.deletingLastPathComponent() { panel.directoryURL = dir }
+        if panel.runModal() == .OK, let url = panel.url { pending = url }
+    }
+
+    private static func describe(_ url: URL) -> String {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.doubleValue ?? 0
+        let date = attrs?[.modificationDate] as? Date
+        let f = DateFormatter()
+        f.dateFormat = "M 月 d 日 HH:mm"
+        return String(format: "%.1f MB", size / 1_048_576) + (date.map { "，修改于 " + f.string(from: $0) } ?? "")
+    }
+
+    private static func clock(_ unix: Int) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "M 月 d 日 HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
+    }
+}
+
 // MARK: - 通用
 
 private struct GeneralPage: View {
@@ -187,6 +292,8 @@ private struct GeneralPage: View {
                         .controlSize(.small)
                 }
             }
+
+            FirmwareSection()
 
             Section("状态") {
                 LabeledContent("bridge") {

@@ -115,6 +115,10 @@ final class AppModel: ObservableObject {
             if op == "set" { pendingDnd = nil }
             if op == "refresh" { refreshing = false }
             if op == "pair" { pairingAnswered = [] }
+            if op == "ota" {
+                otaNotice = Notice(text: msg, isError: true)
+                return
+            }
             if let op, op.hasPrefix("wifi") {
                 // Wi-Fi 的错误显示在设置窗口那一页上，面板上不重复。
                 wifiNotice = Notice(text: msg, isError: true)
@@ -168,6 +172,24 @@ final class AppModel: ObservableObject {
     func clearWifi() {
         wifiNotice = nil
         if !send(.wifiClear) { wifiNotice = Notice(text: "bridge 没在运行，命令没有发出", isError: true) }
+    }
+
+    // MARK: - 无线升级固件
+
+    /// 升级命令被 bridge 拒绝时的说明（显示在设置窗口的「固件」一栏）。
+    @Published var otaNotice: Notice?
+
+    func startOta(path: String) {
+        otaNotice = nil
+        if !send(.ota(path: path)) { otaNotice = Notice(text: "bridge 没在运行，命令没有发出", isError: true) }
+    }
+
+    /// 项目里刚编译出来的固件（按后台服务的安装位置推出项目目录）；没有就是 nil。
+    var builtFirmware: URL? {
+        guard let cli = installInfo?.cli else { return nil }
+        let root = URL(fileURLWithPath: cli).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let bin = root.appendingPathComponent("firmware/.pio/build/stackchan/firmware.bin")
+        return FileManager.default.fileExists(atPath: bin.path) ? bin : nil
     }
 
     func refreshQuota() {
